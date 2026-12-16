@@ -1115,3 +1115,81 @@ class TestWorkerProgress:
         assert calls["stdout"] is subprocess.DEVNULL
         assert calls["kwargs"]["creationflags"] == CREATE_NO_WINDOW
 
+class _FakeRegistry:
+    def __init__(self, best_h264=None, best_hevc=None, sw_fallback="libx264"):
+        self._h264, self._hevc, self._sw = best_h264, best_hevc, sw_fallback
+
+    def get_best_h264(self):
+        return self._h264
+
+    def get_best_hevc(self):
+        return self._hevc
+
+    def get_software_fallback(self, output_format):
+        return self._sw
+
+    def get_fallback(self):
+        return "libx264"
+
+
+def _run_pic_seq_capture(monkeypatch, registry, output_format, exec_result=True):
+    from src.core.config import OutputFormat
+
+    worker = FFmpegWorker(
+        TaskType.PIC_SEQ,
+        {
+            "input_dir": "/tmp/seq",
+            "scan_format": "%04d.png",
+            "output_format": OutputFormat(output_format).value,
+            "width": 1920,
+            "height": 1080,
+        },
+        encoder_registry=registry,
+    )
+    encoders, finished, errors = [], [], []
+    worker.finished.connect(finished.append)
+    worker.error.connect(errors.append)
+    monkeypatch.setattr("src.worker.ffmpeg_worker.pic_seq.detect_alpha", lambda *a, **k: False)
+    monkeypatch.setattr(
+        "src.worker.ffmpeg_worker.pic_seq.build_command",
+        lambda config, encoder, has_alpha: encoders.append(encoder) or ["ffmpeg", "out.mov"],
+    )
+    calls = []
+    monkeypatch.setattr(
+        FFmpegWorker, "_exec_ffmpeg",
+        lambda self, cmd: calls.append(cmd) or (exec_result if len(calls) == 1 else True),
+    )
+    worker._run_pic_seq()
+    return encoders, finished, errors
+
+
+def test_pic_seq_h264_uses_h264_hw_encoder_not_hevc(monkeypatch):
+    from src.core.config import OutputFormat
+
+    registry = _FakeRegistry(best_h264="h264_nvenc", best_hevc="hevc_nvenc")
+    encoders, finished, errors = _run_pic_seq_capture(monkeypatch, registry, OutputFormat.MP4_H264)
+    assert encoders == ["h264_nvenc"]
+    assert finished == ["out.mov"]
+    assert errors == []
+
+
+def test_pic_seq_hevc_without_hw_uses_libx265_fallback(monkeypatch):
+    from src.core.config import OutputFormat
+
+    registry = _FakeRegistry(best_hevc=None, sw_fallback="libx265")
+    encoders, _, errors = _run_pic_seq_capture(monkeypatch, registry, OutputFormat.MP4_HEVC)
+    assert encoders == ["libx265"]
+    assert errors == []
+
+
+def test_pic_seq_retries_with_software_fallback_after_hw_failure(monkeypatch):
+    from src.core.config import OutputFormat
+
+    registry = _FakeRegistry(best_h264="h264_nvenc", sw_fallback="libx264")
+    encoders, finished, errors = _run_pic_seq_capture(
+        monkeypatch, registry, OutputFormat.MP4_H264, exec_result=False
+    )
+    assert encoders == ["h264_nvenc", "libx264"]
+    assert finished == ["out.mov"]
+    assert errors == []
+

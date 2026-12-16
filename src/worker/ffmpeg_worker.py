@@ -164,12 +164,17 @@ class FFmpegWorker(QThread):
         if self._emit_cancelled_if_needed():
             return
 
+        registry = self._encoder_registry
+        fallback = registry.get_software_fallback(config.output_format)
         if config.output_format == OutputFormat.MOV_PRORES:
             encoder = "prores_ks"
-        elif config.hw_accel:
-            encoder = self._encoder_registry.get_best_hevc() or self._encoder_registry.get_fallback()
+        elif not config.hw_accel:
+            encoder = fallback
+        elif config.output_format == OutputFormat.MP4_H264:
+            # 之前这里对 H.264 也取 get_best_hevc()，会在 MP4 H.264 选项下输出 HEVC 流
+            encoder = registry.get_best_h264() or fallback
         else:
-            encoder = self._encoder_registry.get_fallback()
+            encoder = registry.get_best_hevc() or fallback
 
         cmd = pic_seq.build_command(config, encoder=encoder, has_alpha=has_alpha)
         if self._emit_cancelled_if_needed():
@@ -178,8 +183,7 @@ class FFmpegWorker(QThread):
         if self._emit_cancelled_if_needed():
             return
 
-        if not success and encoder != self._encoder_registry.get_fallback() and config.output_format != OutputFormat.MOV_PRORES:
-            fallback = self._encoder_registry.get_fallback()
+        if not success and encoder != fallback and config.output_format != OutputFormat.MOV_PRORES:
             self.progress.emit(0, self._total_frames, f"回退到 {fallback}")
             cmd = pic_seq.build_command(config, encoder=fallback, has_alpha=has_alpha)
             success = self._exec_ffmpeg(cmd)
