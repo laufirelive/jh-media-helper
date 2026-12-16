@@ -1,6 +1,8 @@
+import json
 import os
 import re
-from collections import Counter
+import subprocess
+from dataclasses import dataclass, field
 
 from PIL import Image
 
@@ -13,66 +15,218 @@ BG_COLOR_MAP = {
     BackgroundMode.BLUE: "0x0000FF",
 }
 
+CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+
+_DIGITS_RE = re.compile(r"\d+")
+_PRINTF_NUMBER_RE = re.compile(r"%0?(\d*)d")
+_ALPHA_PIX_FMT_MARKERS = ("rgba", "bgra", "argb", "abgr", "ya8", "ya16", "gbrap", "yuva")
+
+
+class ImageProbeError(Exception):
+    """无法读取图片首帧信息（Pillow 不支持该格式且 ffprobe 也读不到等）。"""
+
+
+@dataclass
+class ScanFormatInfo:
+    format: str
+    count: int
+    first: str
+    last: str
+    ignored: int = 0
+    missing_count: int = 0
+    start_number: int = 0
+    candidates: tuple[str, ...] = field(default_factory=tuple)
+
+
+def _parse_sequence_stem(stem: str) -> tuple[str, str, str, int] | None:
+    """把文件名主体拆成 (前缀, 序号串, 后缀, 位宽)。
+
+    取最长的一段数字作为帧号（等长时取最靠后的那段），兼容 `shot_010_0001`、
+    `comp_0001_v2` 这类带前后缀的命名。
+    """
+    runs = list(_DIGITS_RE.finditer(stem))
+    if not runs:
+        return None
+    best = max(runs, key=lambda m: (len(m.group(0)), m.start()))
+    return stem[:best.start()], best.group(0), stem[best.end():], len(best.group(0))
+
+
+def _format_from_key(key: tuple[str, str, str, int], ext_text: str) -> str:
+    prefix, suffix, _ext, width = key
+    return f"{prefix}%0{width}d{suffix}{ext_text}"
+
+
+def detect_scan_sequence(input_dir: str) -> tuple[ScanFormatInfo | None, str | None]:
+    """探测图片序列的 ffmpeg 扫描格式。
+
+    支持带前缀/后缀的数字序列（如 `shot_%04d.png`、`comp_%04d_v2.png`），
+    少数不按该序列命名的图片会被忽略并计入 `ignored`。
+    返回 (info, None) 或 (None, 失败原因)。
+    """
+    try:
+        entries = os.listdir(input_dir)
+    except OSError as exc:
+        return None, f"无法读取文件夹: {exc}"
+
+    image_entries = [
+        name for name in entries
+        if os.path.splitext(name)[1].lower() in IMAGE_EXTENSIONS
+        and os.path.isfile(os.path.join(input_dir, name))
+    ]
+    if not image_entries:
+        return None, "文件夹中没有图片文件（支持 png/jpg/jpeg/exr/tga/tif/tiff）"
+
+    groups: dict[tuple[str, str, str, int], list[tuple[str, int, str]]] = {}
+    for name in image_entries:
+        stem, ext = os.path.splitext(name)
+        parts = _parse_sequence_stem(stem)
+        if parts is None:
+            continue
+        prefix, digits, suffix, width = parts
+        key = (prefix, suffix, ext.lower(), width)
+        groups.setdefault(key, []).append((name, int(digits), ext))
+
+    if not groups:
+        return None, "文件名里没有数字序号，无法组成图片序列"
+
+    ordered = sorted(groups.items(), key=lambda item: len(item[1]), reverse=True)
+    best_key, best_items = ordered[0]
+    if len(ordered) > 1 and len(ordered[1][1]) == len(best_items):
+        descriptions = "、".join(
+            f"{_format_from_key(k, items[0][2])}（{len(items)} 个）" for k, items in ordered[:3]
+        )
+        return None, f"发现多种命名，无法自动判断：{descriptions}"
+
+    prefix, suffix, _ext_key, width = best_key
+    sorted_items = sorted(best_items, key=lambda item: (item[1], item[0]))
+    rep_ext = sorted_items[0][2]
+    fmt = _format_from_key(best_key, rep_ext)
+    numbers = sorted({number for _, number, _ in best_items})
+    missing = (numbers[-1] - numbers[0] + 1) - len(numbers)
+    return ScanFormatInfo(
+        format=fmt,
+        count=len(best_items),
+        first=sorted_items[0][0],
+        last=sorted_items[-1][0],
+        ignored=len(image_entries) - len(best_items),
+        missing_count=missing,
+        start_number=numbers[0],
+        candidates=tuple(_format_from_key(k, items[0][2]) for k, items in ordered[:3]),
+    ), None
+
 
 def detect_scan_format(input_dir: str) -> tuple[str, int] | None:
     """Detect the ffmpeg scan format from image filenames.
     Returns (format_string, file_count) or None if detection fails.
     Only scans filenames via os.listdir — never loads image data.
     """
-    entries = os.listdir(input_dir)
-    image_files = []
-    for name in entries:
-        ext = os.path.splitext(name)[1].lower()
-        if ext in IMAGE_EXTENSIONS:
-            image_files.append(name)
-
-    if not image_files:
+    info, _reason = detect_scan_sequence(input_dir)
+    if info is None:
         return None
+    return info.format, info.count
 
-    extensions = {os.path.splitext(f)[1].lower() for f in image_files}
-    if len(extensions) != 1:
+
+def _pattern_to_regex(pattern: str) -> re.Pattern:
+    """把 `%06d` 形式的 ffmpeg 模式转成匹配文件名的正则（大小写不敏感）。"""
+    parts: list[str] = []
+    pos = 0
+    for match in _PRINTF_NUMBER_RE.finditer(pattern):
+        parts.append(re.escape(pattern[pos:match.start()]))
+        width = match.group(1)
+        parts.append(rf"\d{{{int(width)}}}" if width else r"\d+")
+        pos = match.end()
+    parts.append(re.escape(pattern[pos:]))
+    return re.compile("^" + "".join(parts) + "$", re.IGNORECASE)
+
+
+def matching_sequence_names(input_dir: str, scan_format: str) -> list[str]:
+    """返回目录中匹配 scan_format 模式的图片文件名（按名称排序）。"""
+    pattern = os.path.basename(scan_format)
+    try:
+        entries = os.listdir(input_dir)
+    except OSError:
+        return []
+    regex = _pattern_to_regex(pattern)
+    names = [
+        name for name in entries
+        if regex.match(name) and os.path.isfile(os.path.join(input_dir, name))
+    ]
+    return sorted(names)
+
+
+def _first_sequence_path(input_dir: str, scan_format: str) -> str | None:
+    names = matching_sequence_names(input_dir, scan_format)
+    if not names:
         return None
-    ext = extensions.pop()
-
-    pattern = re.compile(r"^(\d+)$")
-    digit_widths = Counter()
-    for name in image_files:
-        stem = os.path.splitext(name)[0]
-        m = pattern.match(stem)
-        if not m:
-            return None
-        digit_widths[len(stem)] += 1
-
-    if len(digit_widths) != 1:
-        return None
-
-    width = next(iter(digit_widths))
-    fmt = f"%0{width}d{ext}"
-    return fmt, len(image_files)
+    return os.path.join(input_dir, names[0])
 
 
 def detect_resolution(input_dir: str, scan_format: str) -> tuple[int, int]:
-    """Read resolution from the first image. Only reads header, not pixel data."""
-    entries = sorted(os.listdir(input_dir))
-    ext = os.path.splitext(scan_format)[1]
-    for name in entries:
-        if os.path.splitext(name)[1].lower() == ext.lower():
-            path = os.path.join(input_dir, name)
-            with Image.open(path) as img:
-                return img.size
-    raise FileNotFoundError(f"No image files with extension {ext} in {input_dir}")
+    """Read resolution from the first image. 先用 Pillow（只读文件头），不支持时退回 ffprobe。"""
+    path = _first_sequence_path(input_dir, scan_format)
+    if path is None:
+        raise FileNotFoundError(f"No image files matching {scan_format} in {input_dir}")
+    try:
+        with Image.open(path) as img:
+            return img.size
+    except Exception as pil_error:
+        info = _probe_image_with_ffprobe(path)
+        width, height = (info or {}).get("width"), (info or {}).get("height")
+        if width and height:
+            return int(width), int(height)
+        raise ImageProbeError(
+            f"无法读取首帧 {os.path.basename(path)} 的分辨率（{pil_error}）"
+        ) from pil_error
+
+
+def _probe_image_with_ffprobe(path: str) -> dict | None:
+    try:
+        result = subprocess.run(
+            [
+                "ffprobe",
+                "-v", "error",
+                "-select_streams", "v:0",
+                "-show_entries", "stream=width,height,pix_fmt",
+                "-of", "json",
+                path,
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=CREATE_NO_WINDOW,
+        )
+    except Exception:
+        return None
+    if result.returncode != 0:
+        return None
+    try:
+        data = json.loads(result.stdout or "{}")
+    except ValueError:
+        return None
+    streams = data.get("streams") or []
+    return streams[0] if streams else None
+
+
+def _pix_fmt_has_alpha(pix_fmt: str) -> bool:
+    lowered = pix_fmt.lower()
+    return any(marker in lowered for marker in _ALPHA_PIX_FMT_MARKERS)
 
 
 def detect_alpha(input_dir: str, scan_format: str) -> bool:
     """Check if the first image has an alpha channel. Only reads header."""
-    entries = sorted(os.listdir(input_dir))
-    ext = os.path.splitext(scan_format)[1]
-    for name in entries:
-        if os.path.splitext(name)[1].lower() == ext.lower():
-            path = os.path.join(input_dir, name)
-            with Image.open(path) as img:
-                return img.mode in ("RGBA", "LA", "PA")
-    return False
+    path = _first_sequence_path(input_dir, scan_format)
+    if path is None:
+        return False
+    try:
+        with Image.open(path) as img:
+            return img.mode in ("RGBA", "LA", "PA")
+    except Exception:
+        info = _probe_image_with_ffprobe(path)
+        pix_fmt = (info or {}).get("pix_fmt")
+        if not pix_fmt:
+            return False
+        return _pix_fmt_has_alpha(str(pix_fmt))
 
 
 def validate(config: PicSeqConfig) -> tuple[bool, int, str | None]:
@@ -81,14 +235,10 @@ def validate(config: PicSeqConfig) -> tuple[bool, int, str | None]:
         return False, 0, f"文件夹不存在: {config.input_dir}"
     if config.scan_format is None:
         return False, 0, "扫描格式未指定"
-    ext = os.path.splitext(config.scan_format)[1]
-    count = 0
-    for name in os.listdir(config.input_dir):
-        if os.path.splitext(name)[1].lower() == ext.lower():
-            count += 1
-    if count == 0:
+    names = matching_sequence_names(config.input_dir, config.scan_format)
+    if not names:
         return False, 0, f"未找到匹配 {config.scan_format} 的图片文件"
-    return True, count, None
+    return True, len(names), None
 
 
 def _resolve_output_path(config: PicSeqConfig) -> str:

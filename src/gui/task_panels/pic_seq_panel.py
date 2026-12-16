@@ -19,7 +19,7 @@ from src.core.config import (
     TaskType,
 )
 from src.core.encoder_registry import EncoderRegistry
-from src.core.processors.pic_seq import detect_resolution, detect_scan_format
+from src.core.processors.pic_seq import detect_resolution, detect_scan_sequence
 from src.gui.components.file_selector import FileSelector
 from src.gui.task_panels.base_panel import BaseTaskPanel, _create_separator
 
@@ -158,48 +158,64 @@ class PicSeqPanel(BaseTaskPanel):
         # 每次切换文件夹都清空手输的扫描格式，避免沿用上一目录导致校验仍读旧字符串
         self._scan_format_edit.clear()
         self._scan_format_edit.setPlaceholderText("自动探测")
+        self._detected_scan_format = None
+        self._file_count = 0
+        self._detected_width = None
+        self._detected_height = None
 
-        result = detect_scan_format(input_dir)
-        if result is None:
-            self._detected_scan_format = None
-            self._file_count = 0
-            self._detected_width = None
-            self._detected_height = None
-            # 探测失败时分辨率恢复默认，避免显示上一文件夹的宽高
-            self._width_spin.setValue(3840)
-            self._height_spin.setValue(2160)
-            self._info_label.setText("探测失败: 无法识别图片序列格式\n请手动输入扫描格式")
+        if not input_dir or not os.path.isdir(input_dir):
+            self._reset_resolution_defaults()
+            self._info_label.setText("未选择文件夹")
+            return
+
+        try:
+            info, reason = detect_scan_sequence(input_dir)
+        except Exception as exc:  # 探测异常不能抛进 Qt 槽（PyQt6 下会终止进程）
+            info, reason = None, f"探测出错: {exc}"
+
+        if info is None:
+            self._reset_resolution_defaults()
+            self._info_label.setText(
+                f"探测失败: {reason or '无法识别图片序列格式'}\n请手动输入扫描格式"
+            )
             self._scan_format_edit.setPlaceholderText("请手动输入，如 %06d.png")
             return
 
-        fmt, count = result
+        fmt = info.format
         self._detected_scan_format = fmt
-        self._file_count = count
+        self._file_count = info.count
         self._scan_format_edit.setPlaceholderText(f"{fmt} (自动)")
 
+        resolution_line: str
         try:
             w, h = detect_resolution(input_dir, fmt)
             self._detected_width = w
             self._detected_height = h
             self._width_spin.setValue(w)
             self._height_spin.setValue(h)
-        except FileNotFoundError:
-            self._detected_width = None
-            self._detected_height = None
-            # 读不到首帧时回到默认分辨率，与首次打开面板一致
-            self._width_spin.setValue(3840)
-            self._height_spin.setValue(2160)
+            resolution_line = f"分辨率: {w}x{h}"
+        except Exception:
+            # 首帧读不到（如 PIL 不支持的格式或文件损坏）时仍保留已探测到的格式，不中断界面
+            self._reset_resolution_defaults()
+            resolution_line = "分辨率: 未能读取，请手动确认"
 
-        entries = sorted(
-            [f for f in os.listdir(input_dir)
-             if os.path.splitext(f)[1].lower() == os.path.splitext(fmt)[1].lower()]
-        )
-        first = entries[0] if entries else "?"
-        last = entries[-1] if entries else "?"
-        info = f"检测到 {count} 张图片\n格式: {fmt} (自动)\n{first} → {last}"
-        if self._detected_width and self._detected_height:
-            info += f"\n分辨率: {self._detected_width}x{self._detected_height}"
-        self._info_label.setText(info)
+        lines = [
+            f"检测到 {info.count} 张图片",
+            f"格式: {fmt} (自动)",
+            f"{info.first} → {info.last}",
+            resolution_line,
+        ]
+        if info.ignored:
+            lines.append(f"已忽略 {info.ignored} 个未按此序列命名的图片")
+        if info.missing_count:
+            lines.append(f"⚠ 序号不连续，缺 {info.missing_count} 帧（ffmpeg 会在断点停止）")
+        self._info_label.setText("\n".join(lines))
+
+    def _reset_resolution_defaults(self) -> None:
+        self._detected_width = None
+        self._detected_height = None
+        self._width_spin.setValue(3840)
+        self._height_spin.setValue(2160)
 
     def _on_format_changed(self, index: int):
         fmt = self._format_combo.currentData()

@@ -1,10 +1,20 @@
 import os
 import tempfile
 
+import pytest
 from PIL import Image
 
 from src.core.config import BackgroundMode, OutputFormat, PicSeqConfig
-from src.core.processors.pic_seq import build_command, detect_alpha, detect_resolution, detect_scan_format, validate
+from src.core.processors.pic_seq import (
+    ImageProbeError,
+    build_command,
+    detect_alpha,
+    detect_resolution,
+    detect_scan_format,
+    detect_scan_sequence,
+    matching_sequence_names,
+    validate,
+)
 
 
 def _create_image_seq(tmp_dir: str, count: int, digits: int = 6, ext: str = "png", mode: str = "RGB"):
@@ -159,3 +169,138 @@ class TestBuildCommand:
         cmd = build_command(cfg, encoder="hevc_videotoolbox", has_alpha=True)
         vf_idx = cmd.index("-vf")
         assert "0x0000FF" in cmd[vf_idx + 1]
+
+class TestDetectScanSequence:
+    def test_prefixed_sequence(self):
+        with tempfile.TemporaryDirectory() as d:
+            for i in range(1, 4):
+                Image.new("RGB", (8, 8)).save(os.path.join(d, f"shot_010_{i:04d}.png"))
+            info, reason = detect_scan_sequence(d)
+            assert reason is None
+            assert info.format == "shot_010_%04d.png"
+            assert info.count == 3
+            assert info.ignored == 0
+            assert info.first == "shot_010_0001.png"
+            assert info.last == "shot_010_0003.png"
+            assert info.start_number == 1
+
+    def test_suffix_after_number(self):
+        with tempfile.TemporaryDirectory() as d:
+            for i in (1, 2):
+                Image.new("RGB", (8, 8)).save(os.path.join(d, f"comp_{i:04d}_v2.png"))
+            info, _ = detect_scan_sequence(d)
+            assert info.format == "comp_%04d_v2.png"
+            assert info.count == 2
+
+    def test_longest_digit_run_is_used_as_frame_number(self):
+        with tempfile.TemporaryDirectory() as d:
+            for i in (1, 2):
+                Image.new("RGB", (8, 8)).save(os.path.join(d, f"shot_2024_{i:04d}.png"))
+            info, _ = detect_scan_sequence(d)
+            assert info.format == "shot_2024_%04d.png"
+
+    def test_stray_images_are_ignored_and_counted(self):
+        with tempfile.TemporaryDirectory() as d:
+            for i in range(1, 4):
+                Image.new("RGB", (8, 8)).save(os.path.join(d, f"{i:04d}.png"))
+            Image.new("RGB", (8, 8)).save(os.path.join(d, "contact_sheet.png"))
+            info, _ = detect_scan_sequence(d)
+            assert info.format == "%04d.png"
+            assert info.count == 3
+            assert info.ignored == 1
+
+    def test_gap_in_numbering_is_reported(self):
+        with tempfile.TemporaryDirectory() as d:
+            for i in (1, 2, 4):
+                Image.new("RGB", (8, 8)).save(os.path.join(d, f"{i:04d}.png"))
+            info, _ = detect_scan_sequence(d)
+            assert info.count == 3
+            assert info.missing_count == 1
+
+    def test_ambiguous_tie_returns_reason(self):
+        with tempfile.TemporaryDirectory() as d:
+            for i in (1, 2):
+                Image.new("RGB", (8, 8)).save(os.path.join(d, f"a_{i:04d}.png"))
+                Image.new("RGB", (8, 8)).save(os.path.join(d, f"b_{i:04d}.png"))
+            info, reason = detect_scan_sequence(d)
+            assert info is None
+            assert "多种命名" in reason
+            assert "a_%04d.png" in reason and "b_%04d.png" in reason
+
+    def test_no_digit_names_return_reason(self):
+        with tempfile.TemporaryDirectory() as d:
+            Image.new("RGB", (8, 8)).save(os.path.join(d, "poster.png"))
+            info, reason = detect_scan_sequence(d)
+            assert info is None
+            assert "数字序号" in reason
+
+    def test_folder_without_images_returns_reason(self):
+        with tempfile.TemporaryDirectory() as d:
+            open(os.path.join(d, "notes.txt"), "w").close()
+            info, reason = detect_scan_sequence(d)
+            assert info is None
+            assert "没有图片文件" in reason
+
+
+class TestImageProbeFallbacks:
+    def test_corrupt_first_frame_raises_image_probe_error(self, monkeypatch):
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "0001.png"), "wb") as f:
+                f.write(b"not an image")
+            monkeypatch.setattr("src.core.processors.pic_seq._probe_image_with_ffprobe", lambda path: None)
+            with pytest.raises(ImageProbeError):
+                detect_resolution(d, "%04d.png")
+
+    def test_resolution_falls_back_to_ffprobe_when_pillow_cannot_open(self, monkeypatch):
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "0001.exr"), "wb") as f:
+                f.write(b"fake exr")
+            monkeypatch.setattr(
+                "src.core.processors.pic_seq._probe_image_with_ffprobe",
+                lambda path: {"width": 4096, "height": 2304, "pix_fmt": "gbrapf16le"},
+            )
+            assert detect_resolution(d, "%04d.exr") == (4096, 2304)
+
+    def test_missing_sequence_raises_file_not_found(self):
+        with tempfile.TemporaryDirectory() as d:
+            with pytest.raises(FileNotFoundError):
+                detect_resolution(d, "%04d.png")
+
+    def test_alpha_falls_back_to_ffprobe_pix_fmt(self, monkeypatch):
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "0001.exr"), "wb") as f:
+                f.write(b"fake exr")
+            monkeypatch.setattr(
+                "src.core.processors.pic_seq._probe_image_with_ffprobe",
+                lambda path: {"width": 4, "height": 4, "pix_fmt": "gbrapf16le"},
+            )
+            assert detect_alpha(d, "%04d.exr") is True
+            monkeypatch.setattr(
+                "src.core.processors.pic_seq._probe_image_with_ffprobe",
+                lambda path: {"width": 4, "height": 4, "pix_fmt": "yuv420p"},
+            )
+            assert detect_alpha(d, "%04d.exr") is False
+            monkeypatch.setattr(
+                "src.core.processors.pic_seq._probe_image_with_ffprobe",
+                lambda path: {"width": 4, "height": 4, "pix_fmt": "gray10le"},
+            )
+            assert detect_alpha(d, "%04d.exr") is False
+
+
+class TestMatchingSequenceNames:
+    def test_matches_prefixed_pattern_and_ignores_strays(self):
+        with tempfile.TemporaryDirectory() as d:
+            for name in ("shot_0001.png", "shot_0002.png", "poster.png"):
+                Image.new("RGB", (8, 8)).save(os.path.join(d, name))
+            assert matching_sequence_names(d, "shot_%04d.png") == ["shot_0001.png", "shot_0002.png"]
+
+    def test_validate_counts_only_pattern_matches(self):
+        with tempfile.TemporaryDirectory() as d:
+            for i in range(1, 4):
+                Image.new("RGB", (8, 8)).save(os.path.join(d, f"shot_{i:04d}.png"))
+            Image.new("RGB", (8, 8)).save(os.path.join(d, "poster.png"))
+            ok, count, err = validate(PicSeqConfig(input_dir=d, scan_format="shot_%04d.png"))
+            assert ok is True
+            assert count == 3
+            assert err is None
+
