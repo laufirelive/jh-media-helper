@@ -814,3 +814,90 @@ def test_validate_counts_bgm_times_voice_segments(panel, tmp_path, monkeypatch):
     assert ok is True
     assert count == 2
 
+def _select_input_with_probes(panel, monkeypatch, path):
+    monkeypatch.setattr(combat_audio_panel.combat_audio, "probe_duration", lambda p: 30.0)
+    monkeypatch.setattr(
+        combat_audio_panel.combat_audio,
+        "probe_audio_streams",
+        lambda p: [_make_stream(index=1, audio_position=0, codec="aac")],
+    )
+    panel._input_selector.set_path(str(path))
+
+
+def test_selecting_input_video_autofills_same_name_srt_subtitle(panel, tmp_path, monkeypatch):
+    video = tmp_path / "1111.mp4"
+    video.write_bytes(b"")
+    subtitle = tmp_path / "1111.srt"
+    subtitle.write_text("1\n00:00:00,000 --> 00:00:01,000\nhi\n", encoding="utf-8")
+
+    audio_dir = tmp_path / "audio"
+    audio_dir.mkdir()
+    _select_input_with_probes(panel, monkeypatch, video)
+    panel._audio_dir_selector.set_path(str(audio_dir))
+
+    assert panel._subtitle_selector.path() == str(subtitle)
+    panel._boxed_checkbox.setChecked(True)
+    panel._update_param_states()
+    assert panel.build_config().subtitle_path == str(subtitle)
+
+
+def test_autofill_prefers_srt_when_both_srt_and_ass_exist(panel, tmp_path, monkeypatch):
+    video = tmp_path / "clip.mkv"
+    video.write_bytes(b"")
+    srt = tmp_path / "clip.srt"
+    srt.write_text("1\n", encoding="utf-8")
+    (tmp_path / "clip.ass").write_text("[Script Info]\n", encoding="utf-8")
+
+    _select_input_with_probes(panel, monkeypatch, video)
+
+    assert panel._subtitle_selector.path() == str(srt)
+
+
+def test_autofill_uses_ass_when_only_ass_exists(panel, tmp_path, monkeypatch):
+    video = tmp_path / "clip.mkv"
+    video.write_bytes(b"")
+    ass = tmp_path / "clip.ass"
+    ass.write_text("[Script Info]\n", encoding="utf-8")
+
+    _select_input_with_probes(panel, monkeypatch, video)
+
+    assert panel._subtitle_selector.path() == str(ass)
+
+
+def test_autofill_is_case_insensitive_for_subtitle_extension(panel, tmp_path, monkeypatch):
+    video = tmp_path / "Clip.mkv"
+    video.write_bytes(b"")
+    subtitle = tmp_path / "clip.SRT"
+    subtitle.write_text("1\n", encoding="utf-8")
+
+    _select_input_with_probes(panel, monkeypatch, video)
+
+    assert panel._subtitle_selector.path() == str(subtitle)
+
+
+def test_autofill_clears_stale_subtitle_when_new_input_has_no_subtitle(panel, tmp_path, monkeypatch):
+    first = tmp_path / "1111.mkv"
+    first.write_bytes(b"")
+    (tmp_path / "1111.srt").write_text("1\n", encoding="utf-8")
+    second = tmp_path / "2222.mkv"
+    second.write_bytes(b"")
+
+    _select_input_with_probes(panel, monkeypatch, first)
+    assert panel._subtitle_selector.path() != ""
+
+    _select_input_with_probes(panel, monkeypatch, second)
+    assert panel._subtitle_selector.path() == ""
+
+    panel._input_selector.set_path("")
+    assert panel._subtitle_selector.path() == ""
+
+
+def test_pure_audio_input_does_not_autofill_subtitle(panel, tmp_path, monkeypatch):
+    audio = tmp_path / "voice.m4a"
+    audio.write_bytes(b"")
+    (tmp_path / "voice.srt").write_text("1\n", encoding="utf-8")
+
+    _select_input_with_probes(panel, monkeypatch, audio)
+
+    assert panel._subtitle_selector.path() == ""
+

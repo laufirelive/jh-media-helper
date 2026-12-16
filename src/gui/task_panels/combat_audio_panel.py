@@ -389,6 +389,38 @@ class CombatAudioPanel(BaseTaskPanel):
 
     # --- Signal handlers ---
 
+    @staticmethod
+    def _find_matching_subtitle(input_path: str) -> str | None:
+        """同目录同名 .srt/.ass 字幕（大小写不敏感，两者都有时优先 .srt）。"""
+        directory = os.path.dirname(input_path)
+        stem = os.path.splitext(os.path.basename(input_path))[0].lower()
+        try:
+            entries = os.listdir(directory)
+        except OSError:
+            return None
+        candidates: dict[str, str] = {}
+        for name in entries:
+            name_stem, ext = os.path.splitext(name)
+            ext_lower = ext.lower()
+            if name_stem.lower() == stem and ext_lower in _SUBTITLE_EXTENSIONS:
+                candidate = os.path.join(directory, name)
+                if os.path.isfile(candidate):
+                    candidates.setdefault(ext_lower, candidate)
+        for ext in (".srt", ".ass"):
+            if ext in candidates:
+                return candidates[ext]
+        return None
+
+    def _autofill_subtitle(self, input_path: str) -> None:
+        """输入视频变化时自动匹配同名字幕并填入字幕选择框（纯音频/没找到则清空）。"""
+        selector = getattr(self, "_subtitle_selector", None)
+        if selector is None:
+            return
+        if getattr(self, "_is_pure_audio", False):
+            selector.set_path("")
+            return
+        selector.set_path(CombatAudioPanel._find_matching_subtitle(input_path) or "")
+
     def _on_input_changed(self, path: str):
         self._preview_start_ms = 0
         if not path or not os.path.exists(path):
@@ -397,6 +429,9 @@ class CombatAudioPanel(BaseTaskPanel):
             self._input_duration = 0.0
             self._info_base_text = "未选择文件"
             CombatAudioPanel._refresh_info_label(self)
+            subtitle_selector = getattr(self, "_subtitle_selector", None)
+            if subtitle_selector is not None:
+                subtitle_selector.set_path("")
             self._refresh_tracks_table()
             self._update_param_states()
             self._emit_preview_state()
@@ -417,6 +452,7 @@ class CombatAudioPanel(BaseTaskPanel):
         file_type = "纯音频" if self._is_pure_audio else os.path.splitext(path)[1].upper().lstrip(".")
         self._info_base_text = f"{file_type} · 时长 {dur_str} · 音轨 {len(self._input_streams)}"
         CombatAudioPanel._refresh_info_label(self)
+        CombatAudioPanel._autofill_subtitle(self, path)
 
         self._refresh_tracks_table()
         self._update_param_states()
