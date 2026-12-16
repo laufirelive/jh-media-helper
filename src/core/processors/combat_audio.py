@@ -763,8 +763,6 @@ def validate_voice_file(config: CombatAudioConfig, *, is_audio: bool) -> tuple[b
     """校验可选的第三轨语音音频。"""
     if not config.voice_path:
         return True, None
-    if config.boxed and not is_audio:
-        return False, "封装为 MKV 时暂不支持语音混音，请取消封装或清除语音音频"
     if not os.path.isfile(config.voice_path):
         return False, f"语音音频不存在: {config.voice_path}"
     if not is_pure_audio(config.voice_path):

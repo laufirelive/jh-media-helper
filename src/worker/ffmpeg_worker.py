@@ -347,9 +347,6 @@ class FFmpegWorker(QThread):
             self.error.emit("无法获取输入时长")
             return
         voice_path = config.voice_path or None
-        if voice_path and config.boxed and not is_audio:
-            self.error.emit("封装为 MKV 时暂不支持语音混音，请取消封装或清除语音音频")
-            return
         voice_mode = bool(voice_path)
         # 无音轨视频无法与原片混音，等价于关闭混音（避免 base_audio 为空仍走混音阶段）
         mix_effective = config.mix_enabled and has_audio_streams

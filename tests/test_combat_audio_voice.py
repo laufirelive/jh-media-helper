@@ -132,10 +132,9 @@ class TestValidateVoiceFile:
         ok, err = combat_audio.validate_voice_file(cfg, is_audio=False)
         assert ok is False and "格式不支持" in err
 
-    def test_rejects_voice_with_boxed_mkv(self, tmp_path):
+    def test_accepts_voice_with_boxed_mkv(self, tmp_path):
         cfg = self._config(tmp_path, boxed=True)
-        ok, err = combat_audio.validate_voice_file(cfg, is_audio=False)
-        assert ok is False and "暂不支持语音混音" in err
+        assert combat_audio.validate_voice_file(cfg, is_audio=False) == (True, None)
 
 
 class _WorkerCase:
@@ -231,13 +230,22 @@ class TestVoicePipeline:
         assert case.parallel["desc"] == "混音导出"
         assert [os.path.basename(p) for p in ctx["output_paths"]] == ["01_A_v01_mixed.m4a", "02_B_v01_mixed.m4a"]
 
-    def test_boxed_mode_with_voice_is_rejected(self, monkeypatch, tmp_path):
+    def test_boxed_mode_with_voice_mixes_then_muxes_into_mkv(self, monkeypatch, tmp_path):
         case = _WorkerCase()
-        case.build(monkeypatch, tmp_path, boxed=True)
-        assert case.finished == []
-        assert len(case.errors) == 1
-        assert "暂不支持语音混音" in case.errors[0]
-        assert case.parallel == {}
+        case.build(monkeypatch, tmp_path, mix_enabled=True, boxed=True)
+        assert case.errors == []
+        ctx = case.parallel["ctx"]
+        assert ctx["voice"] is True and ctx["mix"] is True
+        outputs = ctx["output_paths"]
+        assert [os.path.basename(p) for p in outputs] == [
+            "final_00.m4a", "final_01.m4a", "final_02.m4a", "final_03.m4a",
+        ]
+        # 封装阶段把所有混好的音轨和原视频合并进 MKV
+        mux_cmds = [cmd for cmd in case.exec_calls if cmd[0] == "ffmpeg" and any(str(a).endswith(".mkv") for a in cmd)]
+        assert len(mux_cmds) == 1
+        for out in outputs:
+            assert any(out in str(a) for a in mux_cmds[0])
+        assert len(case.finished) == 1 and case.finished[0].endswith(".mkv")
 
 
 class TestFusedOneVoiceTracks:

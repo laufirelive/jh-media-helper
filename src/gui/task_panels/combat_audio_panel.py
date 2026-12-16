@@ -565,10 +565,9 @@ class CombatAudioPanel(BaseTaskPanel):
             self._subtitle_selector.setEnabled(subtitle_enabled)
             self._clear_subtitle_btn.setEnabled(subtitle_enabled)
         if hasattr(self, "_voice_selector"):
-            # 语音混音仅支持音频输出；封装 MKV 时禁用（配置里也会丢弃）
-            voice_enabled = has_valid_input and not (is_video_input and self._boxed_checkbox.isChecked())
-            self._voice_selector.setEnabled(voice_enabled)
-            self._clear_voice_btn.setEnabled(voice_enabled)
+            # 语音混音产物同样可封装进 MKV（混好的音轨和原视频一起合并），只要选了有效输入就可选
+            self._voice_selector.setEnabled(has_valid_input)
+            self._clear_voice_btn.setEnabled(has_valid_input)
 
     def _emit_preview_state(self):
         self.preview_enabled_changed.emit(self.get_preview_btn_enabled())
@@ -1136,8 +1135,6 @@ class CombatAudioPanel(BaseTaskPanel):
         if not boxed or self._is_pure_audio:
             subtitle_path = None
         voice_path = self._voice_selector.path() or None
-        if boxed and not self._is_pure_audio:
-            voice_path = None
 
         return CombatAudioConfig(
             input_path=input_path,

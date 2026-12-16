@@ -749,7 +749,7 @@ def test_stale_bg_duration_results_are_ignored_after_dir_change(panel, monkeypat
     assert panel._bg_files[0].duration == 0.0
     assert panel._bg_table.item(0, 2).text() == "00:00"
 
-def test_voice_selector_disabled_initially_and_follows_input_and_boxed(panel, tmp_path):
+def test_voice_selector_disabled_initially_and_enabled_for_valid_input_even_boxed(panel, tmp_path):
     assert not panel._voice_selector.isEnabled()
 
     input_path = tmp_path / "main.mkv"
@@ -768,12 +768,12 @@ def test_voice_selector_disabled_initially_and_follows_input_and_boxed(panel, tm
     cfg = panel.build_config()
     assert cfg.voice_path == str(voice_path)
 
-    # 视频输入勾选封装 MKV 后语音不可用，配置里也不带 voice_path
+    # 视频输入勾选封装 MKV 后语音仍可用：混好的音轨会和原视频一起封装进 MKV
     panel._boxed_checkbox.setChecked(True)
     panel._update_param_states()
-    assert not panel._voice_selector.isEnabled()
-    assert not panel._clear_voice_btn.isEnabled()
-    assert panel.build_config().voice_path is None
+    assert panel._voice_selector.isEnabled()
+    assert panel._clear_voice_btn.isEnabled()
+    assert panel.build_config().voice_path == str(voice_path)
 
     panel._boxed_checkbox.setChecked(False)
     panel._update_param_states()
