@@ -465,21 +465,22 @@ class TestBuildMkvmergeMuxCommand:
             "/output/final.mkv",
         )
 
-        assert cmd[:4] == [
+        assert cmd[:5] == [
             "/bin/mkvmerge",
+            "--gui-mode",
             "-o",
             "/output/final.mkv",
             "--disable-track-statistics-tags",
         ]
-        assert cmd[4:9] == [
+        assert cmd[5:10] == [
             "--no-audio",
             "--no-chapters",
             "--no-global-tags",
             "--no-track-tags",
             "/video/input.mkv",
         ]
-        assert "--no-video" not in cmd[4:9]
-        assert "--no-subtitles" not in cmd[4:9]
+        assert "--no-video" not in cmd[5:10]
+        assert "--no-subtitles" not in cmd[5:10]
 
     def test_generated_audio_inputs_follow_video_input(self):
         cmd = build_mkvmerge_mux_command(
@@ -526,7 +527,7 @@ class TestBuildMkvmergeMuxCommand:
         )
 
         video_index = cmd.index("/video/input.mkv")
-        video_segment = cmd[4:video_index]
+        video_segment = cmd[5:video_index]
 
         assert cmd.count("/video/input.mkv") == 1
         assert video_segment == [
@@ -554,7 +555,7 @@ class TestBuildMkvmergeMuxCommand:
             path_indices.append(index)
             start = index + 1
 
-        segment_starts = [4, path_indices[0] + 1, path_indices[1] + 1, path_indices[2] + 1]
+        segment_starts = [5, path_indices[0] + 1, path_indices[1] + 1, path_indices[2] + 1]
         for start, end in zip(segment_starts, path_indices):
             segment = cmd[start:end]
             assert "--no-chapters" in segment

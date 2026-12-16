@@ -46,6 +46,14 @@ class TestParseMkvmergeProgressPercent:
     def test_parse_progress_percent(self):
         assert parse_mkvmerge_progress_percent("Progress: 42%") == 42
 
+    def test_parse_gui_mode_progress_line(self):
+        assert parse_mkvmerge_progress_percent("#GUI#progress 7%") == 7
+        assert parse_mkvmerge_progress_percent("#GUI#progress 100%") == 100
+
+    def test_parse_localized_chinese_progress_line(self):
+        assert parse_mkvmerge_progress_percent("进度: 42%") == 42
+        assert parse_mkvmerge_progress_percent("进度：58%") == 58
+
     def test_ignore_non_progress_line(self):
         assert parse_mkvmerge_progress_percent("Multiplexing took 10 seconds.") is None
 
@@ -236,6 +244,63 @@ class TestWorkerProgress:
             (12, 100, "封装MKV"),
             (87, 100, "封装MKV"),
         ]
+
+    def test_exec_mkvmerge_parses_gui_mode_progress_without_polluting_error_detail(self, monkeypatch):
+        fake = _FakeProcess(
+            raise_timeout=False,
+            stdout_lines=[
+                b"mkvmerge v102.0 ('Little Houses') 64-bit\n",
+                b"#GUI#progress 12%\n",
+                b"#GUI#progress 87%\n",
+                b"#GUI#progress 100%\n",
+            ],
+        )
+
+        def fake_popen(cmd, stdout=None, stderr=None, **kwargs):
+            return fake
+
+        monkeypatch.setattr("src.worker.ffmpeg_worker.subprocess.Popen", fake_popen)
+
+        worker = FFmpegWorker(TaskType.COMBAT_AUDIO, {}, encoder_registry=None)
+        progress_events = []
+        worker.progress.connect(lambda current, total, desc: progress_events.append((current, total, desc)))
+
+        assert worker._exec_ffmpeg(
+            ["mkvmerge", "--gui-mode", "-o", "out.mkv", "in.mkv"],
+            progress_desc="封装MKV",
+        ) is True
+        assert progress_events == [
+            (12, 100, "封装MKV"),
+            (87, 100, "封装MKV"),
+            (100, 100, "封装MKV"),
+        ]
+        assert "#GUI#progress" not in (worker._last_ffmpeg_error_detail or "")
+
+    def test_exec_mkvmerge_full_windows_path_with_exe_still_reads_stdout(self, monkeypatch):
+        fake = _FakeProcess(
+            raise_timeout=False,
+            stdout_lines=[b"#GUI#progress 35%\n", b"#GUI#progress 100%\n"],
+        )
+        calls = {}
+
+        def fake_popen(cmd, stdout=None, stderr=None, **kwargs):
+            calls["stdout"] = stdout
+            calls["stderr"] = stderr
+            return fake
+
+        monkeypatch.setattr("src.worker.ffmpeg_worker.subprocess.Popen", fake_popen)
+
+        worker = FFmpegWorker(TaskType.COMBAT_AUDIO, {}, encoder_registry=None)
+        progress_events = []
+        worker.progress.connect(lambda current, total, desc: progress_events.append((current, total, desc)))
+
+        assert worker._exec_ffmpeg(
+            [r"C:\Program Files\MKVToolNix\mkvmerge.exe", "--gui-mode", "-o", "out.mkv", "in.mkv"],
+            progress_desc="封装MKV",
+        ) is True
+        assert calls["stdout"] is subprocess.PIPE
+        assert calls["stderr"] is subprocess.STDOUT
+        assert progress_events == [(35, 100, "封装MKV"), (100, 100, "封装MKV")]
 
     def test_exec_ffmpeg_keeps_default_success_as_returncode_zero_only(self, monkeypatch):
         fake = _FakeProcess(raise_timeout=False, returncode=1)

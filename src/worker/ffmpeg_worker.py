@@ -19,7 +19,9 @@ from src.core.processors import combat_audio, pic_seq
 
 _FRAME_RE = re.compile(r"frame=\s*(\d+)")
 _OUT_TIME_RE = re.compile(r"out_time_(?:us|ms)=(\d+)")
-_MKVMERGE_PROGRESS_RE = re.compile(r"Progress:\s*(\d+)%")
+# mkvmerge 默认模式进度是本地化文本（中文系统为「进度: 42%」）且只用 \r 分隔；
+# 用 --gui-mode 后是稳定的 "#GUI#progress 42%"（\n 结尾），同时兼容旧格式
+_MKVMERGE_PROGRESS_RE = re.compile(r"(?:#GUI#progress\s+|Progress:\s*|进度[:：]\s*)(\d+)%")
 _LINE_SPLIT_RE = re.compile(r"[\r\n]+")
 # PyInstaller console=False 下避免每个子进程分配/闪烁控制台窗口
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
@@ -121,6 +123,8 @@ class FFmpegWorker(QThread):
             "speed=",
             "progress=",
             "Progress:",
+            "进度:",
+            "#GUI#progress",
         )
         return line.startswith(prefixes)
 
@@ -192,7 +196,8 @@ class FFmpegWorker(QThread):
             self.error.emit("FFmpeg 编码失败")
 
     def _with_progress_args(self, cmd: list[str]) -> list[str]:
-        if not cmd or cmd[0] != "ffmpeg":
+        # 按规范化基名判断（兼容完整路径 / .exe 后缀）
+        if self._command_basename(cmd) != "ffmpeg":
             return cmd
         if "-progress" in cmd:
             return cmd
@@ -200,9 +205,14 @@ class FFmpegWorker(QThread):
 
     @staticmethod
     def _command_basename(cmd: list[str]) -> str:
+        """cmd[0] 的规范化基名：去掉目录与 .exe 后缀并小写。
+
+        Windows 下 mkvmerge 传的是完整路径 `.../mkvmerge.exe`，若直接 os.path.basename
+        会得到 "mkvmerge.exe" 而匹配不上 "mkvmerge"，导致 stdout 被丢弃、进度永远 0。
+        """
         if not cmd:
             return ""
-        return os.path.basename(cmd[0])
+        return os.path.splitext(os.path.basename(cmd[0]))[0].lower()
 
     def _run_ffmpeg_process(
         self,

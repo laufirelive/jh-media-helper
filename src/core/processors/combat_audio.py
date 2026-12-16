@@ -371,6 +371,7 @@ def build_mkvmerge_mux_command(
     """Build mkvmerge command to mux video with final audio tracks."""
     cmd = [
         mkvmerge_path,
+        "--gui-mode",  # 输出稳定可解析的 `#GUI#progress NN%`（默认模式是本地化文本且只用 \r 刷新）
         "-o",
         output_path,
         "--disable-track-statistics-tags",
