@@ -1,3 +1,6 @@
+import threading
+import time
+
 import pytest
 from PyQt6.QtWidgets import QApplication, QRadioButton, QScrollArea, QWidget
 from unittest.mock import Mock
@@ -522,13 +525,60 @@ def test_file_info_stays_above_scroll_limited_secondary_video_list(panel):
     assert isinstance(panel._secondary_scroll, QScrollArea)
     assert panel._secondary_scroll.maximumHeight() > 0
     assert panel._secondary_scroll.maximumHeight() <= 180
-    assert left_layout.indexOf(panel._info_group) < left_layout.indexOf(panel._secondary_group)
+    assert left_layout.indexOf(panel._info_label) < left_layout.indexOf(panel._secondary_group)
 
 
-def test_file_info_group_has_height_limit_so_secondary_group_remains_visible(panel):
-    assert panel._info_group.maximumHeight() > 0
-    assert panel._info_group.maximumHeight() <= 130
-    assert panel._info_label.wordWrap()
+def test_voice_row_sits_between_input_and_audio_dir_and_info_is_single_line(panel):
+    upper_layout = panel.layout().itemAt(0).layout()
+    left_layout = upper_layout.itemAt(0).layout()
+
+    voice_index = None
+    for i in range(left_layout.count()):
+        child = left_layout.itemAt(i).layout()
+        if child is not None and child.indexOf(panel._voice_selector) >= 0:
+            voice_index = i
+            break
+    assert voice_index is not None
+
+    assert not panel._info_label.wordWrap()
+    assert panel._info_label.height() <= 30
+    assert not hasattr(panel, "_info_group")
+    assert (
+        left_layout.indexOf(panel._input_selector)
+        < voice_index
+        < left_layout.indexOf(panel._audio_dir_selector)
+        < left_layout.indexOf(panel._info_label)
+        < left_layout.indexOf(panel._secondary_group)
+    )
+
+
+
+def test_info_label_is_compact_single_line_summary(panel, tmp_path, monkeypatch):
+    input_path = tmp_path / "episode.mkv"
+    input_path.write_bytes(b"")
+    audio_dir = tmp_path / "audio"
+    audio_dir.mkdir()
+    for name in ("a.aac", "b.aac"):
+        (audio_dir / name).write_bytes(b"")
+
+    monkeypatch.setattr(combat_audio_panel.combat_audio, "probe_duration", lambda path: 30.0)
+    monkeypatch.setattr(
+        combat_audio_panel.combat_audio,
+        "probe_audio_streams",
+        lambda path: [_make_stream(index=1, audio_position=0, codec="aac")],
+    )
+
+    assert panel._info_label.text() == "未选择文件"
+    panel._input_selector.set_path(str(input_path))
+    assert panel._info_label.text() == "MKV · 时长 00:30 · 音轨 1"
+    assert "\n" not in panel._info_label.text()
+
+    panel._audio_dir_selector.set_path(str(audio_dir))
+    assert panel._info_label.text() == "MKV · 时长 00:30 · 音轨 1 · 背景音乐 2 个文件"
+    assert "\n" not in panel._info_label.text()
+
+    panel._input_selector.set_path("")
+    assert panel._info_label.text() == "未选择文件"
 
 
 def test_validate_boxed_video_reports_missing_secondary_video(panel, tmp_path, monkeypatch):
@@ -646,3 +696,121 @@ def test_validate_non_boxed_uses_audio_count(panel, tmp_path):
     assert ok
     assert count == 2
     assert err is None
+
+def test_thread_spin_defaults_to_cpu_based_default(panel):
+    assert panel._thread_spin.value() == combat_audio_panel.default_thread_count()
+
+
+def test_audio_dir_duration_probing_runs_in_background_and_updates_rows(panel, tmp_path, monkeypatch, qapp):
+    audio_dir = tmp_path / "audio"
+    audio_dir.mkdir()
+    for name in ("song-1.aac", "song-2.aac"):
+        (audio_dir / name).write_bytes(b"")
+
+    main_thread = threading.main_thread()
+    calls = []
+
+    def slow_probe(path):
+        calls.append(threading.current_thread() is main_thread)
+        time.sleep(0.15)
+        return 75.0 if path.endswith("song-1.aac") else 42.0
+
+    monkeypatch.setattr(combat_audio_panel.combat_audio, "probe_duration", slow_probe)
+
+    started = time.perf_counter()
+    panel._audio_dir_selector.set_path(str(audio_dir))
+    elapsed = time.perf_counter() - started
+
+    # 选目录立即返回，时长先占位
+    assert elapsed < 0.15
+    assert panel._bg_table.item(0, 2).text() == "00:00"
+
+    deadline = time.time() + 5
+    texts = []
+    while time.time() < deadline:
+        qapp.processEvents()
+        texts = [panel._bg_table.item(r, 2).text() for r in range(panel._bg_table.rowCount())]
+        if texts == ["01:15", "00:42"]:
+            break
+        time.sleep(0.01)
+
+    assert texts == ["01:15", "00:42"]
+    assert [info.duration for info in panel._bg_files] == [75.0, 42.0]
+    assert calls and all(is_main_thread is False for is_main_thread in calls)
+
+
+def test_stale_bg_duration_results_are_ignored_after_dir_change(panel, monkeypatch):
+    panel._bg_probe_generation = 5
+    panel._bg_files = [type("Bg", (), {"path": "/music/a.aac", "filename": "a.aac", "duration": 0.0})()]
+    panel._refresh_bg_table()
+
+    panel._on_bg_duration_probed(4, "/music/a.aac", 99.0)
+
+    assert panel._bg_files[0].duration == 0.0
+    assert panel._bg_table.item(0, 2).text() == "00:00"
+
+def test_voice_selector_disabled_initially_and_follows_input_and_boxed(panel, tmp_path):
+    assert not panel._voice_selector.isEnabled()
+
+    input_path = tmp_path / "main.mkv"
+    input_path.write_bytes(b"")
+    voice_path = tmp_path / "voice.aac"
+    voice_path.write_bytes(b"")
+
+    audio_dir = tmp_path / "audio"
+    audio_dir.mkdir()
+
+    panel._input_selector.set_path(str(input_path))
+    panel._audio_dir_selector.set_path(str(audio_dir))
+    assert panel._voice_selector.isEnabled()
+
+    panel._voice_selector.set_path(str(voice_path))
+    cfg = panel.build_config()
+    assert cfg.voice_path == str(voice_path)
+
+    # 视频输入勾选封装 MKV 后语音不可用，配置里也不带 voice_path
+    panel._boxed_checkbox.setChecked(True)
+    panel._update_param_states()
+    assert not panel._voice_selector.isEnabled()
+    assert not panel._clear_voice_btn.isEnabled()
+    assert panel.build_config().voice_path is None
+
+    panel._boxed_checkbox.setChecked(False)
+    panel._update_param_states()
+    assert panel._voice_selector.isEnabled()
+    assert panel.build_config().voice_path == str(voice_path)
+
+
+def test_validate_counts_bgm_times_voice_segments(panel, tmp_path, monkeypatch):
+    input_path = tmp_path / "main.mkv"
+    input_path.write_bytes(b"")
+    audio_dir = tmp_path / "audio"
+    audio_dir.mkdir()
+    for name in ("a.aac", "b.aac"):
+        (audio_dir / name).write_bytes(b"")
+    voice_path = tmp_path / "voice.aac"
+    voice_path.write_bytes(b"")
+
+    def fake_probe(path):
+        if path == str(input_path):
+            return 20.0
+        if path == str(voice_path):
+            return 45.0  # 20 + 20 + 余 5（< 12）→ 2 段
+        return 20.0
+
+    monkeypatch.setattr(combat_audio_panel.combat_audio, "probe_duration", fake_probe)
+
+    panel._input_selector.set_path(str(input_path))
+    panel._audio_dir_selector.set_path(str(audio_dir))
+    panel._voice_selector.set_path(str(voice_path))
+
+    ok, count, err = panel.validate()
+    assert ok is True
+    assert err is None
+    assert count == 4
+
+    panel._voice_selector.set_path("")
+    ok, count, err = panel.validate()
+    assert ok is True
+    assert count == 2
+

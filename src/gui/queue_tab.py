@@ -75,6 +75,7 @@ class QueueTab(QWidget):
         self._queue_manager = queue_manager
         self._encoder_registry = encoder_registry
         self._worker: FFmpegWorker | None = None
+        self._retiring_workers: list[FFmpegWorker] = []
         self._cancelling_task_id: str | None = None
         self._running = False
         self._last_refresh_time = 0.0
@@ -333,7 +334,7 @@ class QueueTab(QWidget):
         fmt, count = result
         try:
             w, h = detect_resolution(folder, fmt)
-        except FileNotFoundError:
+        except Exception:
             w, h = 3840, 2160
 
         config = PicSeqConfig(
@@ -530,7 +531,7 @@ class QueueTab(QWidget):
         self._cancelling_task_id = None
         self._queue_manager.save()
         self._refresh_table()
-        self._worker = None
+        self._release_worker()
         self._sync_selected_task_details()
         self._run_next()
 
@@ -548,12 +549,38 @@ class QueueTab(QWidget):
         self._cancelling_task_id = None
         self._queue_manager.save()
         self._refresh_table()
-        self._worker = None
+        self._release_worker()
         if not is_cancel:
             summary, details = FFmpegWorker.split_error_message(message)
             self._progress.set_error(summary or "任务失败", details or None)
         self._sync_selected_task_details()
         self._run_next()
+
+    def _release_worker(self) -> None:
+        """释放已发 finished/error 的 worker。
+
+        自定义 finished/error 信号在 QThread.run() 末尾发出，主线程处理时线程可能尚未真正退出；
+        立即丢引用会触发 Qt fatal「QThread: Destroyed while thread is still running」。
+        因此保留引用直到 isFinished() 为真再 deleteLater()。
+        """
+        worker = self._worker
+        self._worker = None
+        if worker is None:
+            return
+        self._retiring_workers.append(worker)
+
+        def dispose() -> None:
+            is_finished = getattr(worker, "isFinished", None)
+            if callable(is_finished) and not is_finished():
+                QTimer.singleShot(20, dispose)
+                return
+            if worker in self._retiring_workers:
+                self._retiring_workers.remove(worker)
+            delete_later = getattr(worker, "deleteLater", None)
+            if callable(delete_later):
+                delete_later()
+
+        QTimer.singleShot(0, dispose)
 
     def _on_cancel_current(self):
         # 队列正在跑 FFmpeg：终止当前进程并从队列移除该条

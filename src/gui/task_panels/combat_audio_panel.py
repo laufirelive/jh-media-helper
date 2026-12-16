@@ -1,6 +1,7 @@
 # src/gui/task_panels/combat_audio_panel.py
 import os
 import tempfile
+import threading
 
 import shutil
 
@@ -26,7 +27,7 @@ from PyQt6.QtWidgets import (
     QMessageBox,
 )
 
-from src.core.config import CombatAudioConfig, TaskType
+from src.core.config import CombatAudioConfig, TaskType, default_thread_count
 from src.core.preview_cache import (
     PreviewCacheSession,
     build_base_audio_cache_key,
@@ -40,6 +41,8 @@ from src.gui.task_panels.base_panel import BaseTaskPanel
 
 _MEDIA_FILTER = "媒体文件 (*.mp4 *.mkv *.mov *.avi *.aac *.m4a *.mp3 *.wav *.flac);;所有文件 (*)"
 _SUBTITLE_FILTER = "字幕文件 (*.srt *.ass);;所有文件 (*)"
+_AUDIO_FILTER = "音频文件 (*.aac *.m4a *.mp3 *.wav *.flac);;所有文件 (*)"
+_PURE_AUDIO_EXTENSIONS = {".aac", ".m4a", ".mp3", ".wav", ".flac"}
 _MEDIA_EXTENSIONS = {".mp4", ".mkv", ".mov", ".avi", ".aac", ".m4a", ".mp3", ".wav", ".flac"}
 _VIDEO_EXTENSIONS = {".mp4", ".mkv", ".mov", ".avi"}
 _SUBTITLE_EXTENSIONS = {".srt", ".ass"}
@@ -47,6 +50,7 @@ _SUBTITLE_EXTENSIONS = {".srt", ".ass"}
 
 class CombatAudioPanel(BaseTaskPanel):
     preview_enabled_changed = pyqtSignal(bool)
+    bg_duration_probed = pyqtSignal(int, str, float)
 
     def __init__(
         self,
@@ -63,8 +67,11 @@ class CombatAudioPanel(BaseTaskPanel):
         self._secondary_video_paths: list[str] = []
         self._mkvmerge_path: str | None = None
         self._mux_backend = "auto"
+        self._bg_probe_generation = 0
+        self._info_base_text = "未选择文件"
         super().__init__(parent, init_layout=False)
         self._init_custom_layout()
+        self.bg_duration_probed.connect(self._on_bg_duration_probed)
 
     # --- Abstract method stubs (not used since init_layout=False) ---
     def _build_left_panel(self, layout):
@@ -97,29 +104,27 @@ class CombatAudioPanel(BaseTaskPanel):
         self._track_radio_group.buttonClicked.connect(self._on_selected_track_changed)
         self._bg_table.selectionModel().selectionChanged.connect(lambda *_: self._emit_preview_state())
 
-    def resizeEvent(self, event) -> None:
-        super().resizeEvent(event)
-        self._sync_info_group_height_with_output()
-
-    def showEvent(self, event) -> None:
-        super().showEvent(event)
-        self._sync_info_group_height_with_output()
-
-    def _sync_info_group_height_with_output(self) -> None:
-        """左侧「文件信息」高度与右侧「输出设置」一致，便于与右栏区块上下沿对齐。"""
-        og = getattr(self, "_out_group", None)
-        ig = getattr(self, "_info_group", None)
-        if og is None or ig is None:
-            return
-        h = og.height()
-        if h <= 0:
-            h = og.sizeHint().height()
-        if h > 0:
-            ig.setFixedHeight(min(h, ig.maximumHeight()))
+    def _resize_table_columns(self) -> None:
+        """按内容给非伸缩列设固定宽度（ResizeToContents 只按字体度量算、不含单元格内边距，
+        200% 缩放下会把 "AAC"/"00:20" 之类省略成 "A…"/"00…"）。"""
+        tracks = getattr(self, "_tracks_table", None)
+        if tracks is not None:
+            header = tracks.horizontalHeader()
+            for col in (0, 1, 2, 4, 5, 6):
+                header.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
+                width = max(tracks.sizeHintForColumn(col), header.sectionSizeHint(col)) + 18
+                tracks.setColumnWidth(col, width)
+        bg_table = getattr(self, "_bg_table", None)
+        if bg_table is not None:
+            header = bg_table.horizontalHeader()
+            for col in (0, 2, 3):
+                header.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
+                width = max(bg_table.sizeHintForColumn(col), header.sectionSizeHint(col)) + 18
+                bg_table.setColumnWidth(col, width)
 
     def _build_upper_left(self, parent_layout: QHBoxLayout):
         left = QVBoxLayout()
-        left.setSpacing(10)
+        left.setSpacing(8)
 
         self._input_selector = FileSelector(
             label="输入视频/音频:",
@@ -133,6 +138,28 @@ class CombatAudioPanel(BaseTaskPanel):
         self._input_selector.path_changed.connect(self._on_input_changed)
         left.addWidget(self._input_selector)
 
+        # 语音作为第三轨输入，紧跟在输入视频/音频之后、背景音乐目录之前
+        voice_row = QHBoxLayout()
+        voice_row.setSpacing(6)
+        self._voice_selector = FileSelector(
+            label="语音音频(可选，第三轨):",
+            placeholder="与原音/背景音乐混合",
+            dialog_mode="file",
+            file_filter=_AUDIO_FILTER,
+            drop_enabled=True,
+            drop_kind="file",
+            drop_file_filter=_PURE_AUDIO_EXTENSIONS,
+        )
+        self._voice_selector.setEnabled(False)
+        self._voice_selector.path_changed.connect(self._on_voice_changed)
+        voice_row.addWidget(self._voice_selector, 1)
+        self._clear_voice_btn = QPushButton("清空")
+        self._clear_voice_btn.setEnabled(False)
+        self._clear_voice_btn.clicked.connect(lambda: self._voice_selector.set_path(""))
+        # 与 FileSelector 内部「浏览...」按钮同一行（底对齐），不随整块垂直居中
+        voice_row.addWidget(self._clear_voice_btn, 0, Qt.AlignmentFlag.AlignBottom)
+        left.addLayout(voice_row)
+
         self._audio_dir_selector = FileSelector(
             label="音频目录:",
             placeholder="选择背景音乐文件夹...",
@@ -143,19 +170,12 @@ class CombatAudioPanel(BaseTaskPanel):
         self._audio_dir_selector.path_changed.connect(self._on_audio_dir_changed)
         left.addWidget(self._audio_dir_selector)
 
-        self._info_group = QGroupBox("文件信息")
-        info_layout = QVBoxLayout(self._info_group)
+        # 文件信息压缩成单行（无分组框），留在音频目录下方原位
         self._info_label = QLabel("未选择文件")
         self._info_label.setStyleSheet("color: gray;")
-        # 高度与右侧「输出设置」拉齐后，长文案在框内换行
-        self._info_label.setWordWrap(True)
-        self._info_group.setMaximumHeight(120)
-        self._info_group.setSizePolicy(
-            QSizePolicy.Policy.Preferred,
-            QSizePolicy.Policy.Maximum,
-        )
-        info_layout.addWidget(self._info_label)
-        left.addWidget(self._info_group)
+        self._info_label.setWordWrap(False)
+        self._info_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        left.addWidget(self._info_label)
 
         self._build_secondary_video_group(left)
 
@@ -181,7 +201,8 @@ class CombatAudioPanel(BaseTaskPanel):
         thread_row.addWidget(QLabel("并行线程数"))
         self._thread_spin = QSpinBox()
         self._thread_spin.setRange(1, 16)
-        self._thread_spin.setValue(1)
+        self._thread_spin.setValue(default_thread_count())
+        self._thread_spin.setToolTip("默认按 CPU 核数自动取值，可手动调整")
         thread_row.addWidget(self._thread_spin, 1)
         mix_layout.addLayout(thread_row)
 
@@ -224,7 +245,7 @@ class CombatAudioPanel(BaseTaskPanel):
         self._clear_subtitle_btn = QPushButton("清空")
         self._clear_subtitle_btn.clicked.connect(self._clear_subtitle)
         self._clear_subtitle_btn.setEnabled(False)
-        subtitle_row.addWidget(self._clear_subtitle_btn)
+        subtitle_row.addWidget(self._clear_subtitle_btn, 0, Qt.AlignmentFlag.AlignBottom)
         out_layout.addLayout(subtitle_row)
 
         self._output_selector = FileSelector(
@@ -325,7 +346,7 @@ class CombatAudioPanel(BaseTaskPanel):
         self._tracks_table.setSelectionMode(QTableWidget.SelectionMode.NoSelection)
         self._tracks_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self._tracks_table.verticalHeader().setVisible(False)
-        self._tracks_table.setMinimumHeight(160)
+        self._tracks_table.setMinimumHeight(110)
         self._tracks_table.setSizePolicy(
             QSizePolicy.Policy.Expanding,
             QSizePolicy.Policy.Expanding,
@@ -355,7 +376,7 @@ class CombatAudioPanel(BaseTaskPanel):
         self._bg_table.verticalHeader().sectionMoved.connect(self._on_bg_row_moved)
         self._bg_table.setDragDropMode(QTableWidget.DragDropMode.InternalMove)
         self._bg_table.viewport().installEventFilter(self)
-        self._bg_table.setMinimumHeight(160)
+        self._bg_table.setMinimumHeight(110)
         self._bg_table.setSizePolicy(
             QSizePolicy.Policy.Expanding,
             QSizePolicy.Policy.Expanding,
@@ -374,7 +395,8 @@ class CombatAudioPanel(BaseTaskPanel):
             self._input_streams = []
             self._is_pure_audio = False
             self._input_duration = 0.0
-            self._info_label.setText("未选择文件")
+            self._info_base_text = "未选择文件"
+            CombatAudioPanel._refresh_info_label(self)
             self._refresh_tracks_table()
             self._update_param_states()
             self._emit_preview_state()
@@ -393,33 +415,75 @@ class CombatAudioPanel(BaseTaskPanel):
 
         dur_str = self._format_duration(self._input_duration)
         file_type = "纯音频" if self._is_pure_audio else os.path.splitext(path)[1].upper().lstrip(".")
-        self._info_label.setText(
-            f"类型: {file_type}\n时长: {dur_str}\n音轨数: {len(self._input_streams)}"
-        )
+        self._info_base_text = f"{file_type} · 时长 {dur_str} · 音轨 {len(self._input_streams)}"
+        CombatAudioPanel._refresh_info_label(self)
 
         self._refresh_tracks_table()
         self._update_param_states()
         self._emit_preview_state()
 
     def _on_audio_dir_changed(self, path: str):
+        generation = getattr(self, "_bg_probe_generation", 0) + 1
+        self._bg_probe_generation = generation
         if not path or not os.path.isdir(path):
             self._bg_files = []
             self._refresh_bg_table()
+            self._update_info_bg_count()
             self._emit_preview_state()
             return
 
         self._bg_files = combat_audio.scan_audio_dir(path)
-        # Probe durations
-        for f in self._bg_files:
-            f.duration = combat_audio.probe_duration(f.path)
         self._refresh_bg_table()
         self._update_info_bg_count()
         self._emit_preview_state()
+        # 时长在后台线程逐个探测，选目录立即返回，不再阻塞 UI 线程
+        CombatAudioPanel._start_bg_duration_probe(self, generation, list(self._bg_files))
+
+    def _start_bg_duration_probe(self, generation: int, files: list) -> None:
+        """后台 daemon 线程探测 BGM 时长；结果通过信号回主线程按 path 更新对应行。"""
+        probed_signal = getattr(self, "bg_duration_probed", None)
+        if not files or probed_signal is None:
+            return
+
+        def probe() -> None:
+            for info in files:
+                if generation != getattr(self, "_bg_probe_generation", generation):
+                    return
+                try:
+                    duration = combat_audio.probe_duration(info.path)
+                except Exception:
+                    duration = 0.0
+                try:
+                    probed_signal.emit(generation, info.path, duration)
+                except RuntimeError:
+                    return  # 面板已销毁
+
+        threading.Thread(target=probe, name="jh-bg-duration-probe", daemon=True).start()
+
+    def _on_bg_duration_probed(self, generation: int, path: str, duration: float) -> None:
+        if generation != self._bg_probe_generation:
+            return  # 目录已切换，丢弃过期结果
+        for info in self._bg_files:
+            if info.path == path:
+                info.duration = duration
+                break
+        for row in range(self._bg_table.rowCount()):
+            item = self._bg_table.item(row, 1)
+            if item is None or item.data(Qt.ItemDataRole.UserRole) != path:
+                continue
+            dur_item = self._bg_table.item(row, 2)
+            if dur_item is not None:
+                dur_item.setText(self._format_duration(duration))
+                CombatAudioPanel._resize_table_columns(self)
+            break
 
     def _on_mix_toggled(self, checked: bool):
         self._volume_spin.setEnabled(checked)
         self._update_param_states()
         self._emit_preview_state()
+
+    def _on_voice_changed(self, _path: str):
+        self._update_param_states()
 
     def _on_selected_track_changed(self, *_args):
         self._refresh_preview_start_cells()
@@ -464,17 +528,30 @@ class CombatAudioPanel(BaseTaskPanel):
             subtitle_enabled = is_video_input and self._boxed_checkbox.isChecked()
             self._subtitle_selector.setEnabled(subtitle_enabled)
             self._clear_subtitle_btn.setEnabled(subtitle_enabled)
+        if hasattr(self, "_voice_selector"):
+            # 语音混音仅支持音频输出；封装 MKV 时禁用（配置里也会丢弃）
+            voice_enabled = has_valid_input and not (is_video_input and self._boxed_checkbox.isChecked())
+            self._voice_selector.setEnabled(voice_enabled)
+            self._clear_voice_btn.setEnabled(voice_enabled)
 
     def _emit_preview_state(self):
         self.preview_enabled_changed.emit(self.get_preview_btn_enabled())
 
     def _update_info_bg_count(self):
-        text = self._info_label.text()
-        lines = text.split("\n")
-        # Remove old bg count line if present
-        lines = [l for l in lines if not l.startswith("背景音乐:")]
-        lines.append(f"背景音乐: {len(self._bg_files)} 个文件")
-        self._info_label.setText("\n".join(lines))
+        CombatAudioPanel._refresh_info_label(self)
+
+    def _refresh_info_label(self) -> None:
+        """单行摘要：`类型 · 时长 · 音轨数 · 背景音乐 N 个文件`。"""
+        label = getattr(self, "_info_label", None)
+        if label is None:
+            return
+        base = getattr(self, "_info_base_text", "未选择文件")
+        bg_files = getattr(self, "_bg_files", []) or []
+        if base == "未选择文件" or not bg_files:
+            text = base
+        else:
+            text = f"{base} · 背景音乐 {len(bg_files)} 个文件"
+        label.setText(text)
 
     # --- Table refresh ---
 
@@ -546,6 +623,7 @@ class CombatAudioPanel(BaseTaskPanel):
                 first_radio.setChecked(True)
 
         self._refresh_preview_start_cells()
+        CombatAudioPanel._resize_table_columns(self)
 
     def _refresh_preview_start_cells(self) -> None:
         selected_audio_position = self._track_radio_group.checkedId()
@@ -586,6 +664,7 @@ class CombatAudioPanel(BaseTaskPanel):
             )
             self._bg_table.setCellWidget(row, 3, btn)
             self._bg_play_buttons.append(btn)
+        CombatAudioPanel._resize_table_columns(self)
 
     def _on_bg_row_moved(self, logical: int, old_visual: int, new_visual: int):
         """Internal row-move signal fires before drop fully settles; defer reconciliation to drop handling."""
@@ -979,7 +1058,13 @@ class CombatAudioPanel(BaseTaskPanel):
         audio_count = len(self._bg_files) if self._bg_files else len(combat_audio.scan_audio_dir(audio_dir))
         if config.boxed and not self._is_pure_audio:
             return True, 1 + len(config.secondary_video_paths or []), None
-        return True, audio_count, None
+        output_count = audio_count
+        if config.voice_path and self._input_duration > 0:
+            voice_duration = combat_audio.probe_duration(config.voice_path)
+            segments = combat_audio.plan_voice_segments(voice_duration, self._input_duration)
+            if segments:
+                output_count = audio_count * len(segments)
+        return True, output_count, None
 
     def build_config(self) -> CombatAudioConfig | None:
         return self._build_combat_config()
@@ -1014,6 +1099,9 @@ class CombatAudioPanel(BaseTaskPanel):
         subtitle_path = self._subtitle_selector.path() or None
         if not boxed or self._is_pure_audio:
             subtitle_path = None
+        voice_path = self._voice_selector.path() or None
+        if boxed and not self._is_pure_audio:
+            voice_path = None
 
         return CombatAudioConfig(
             input_path=input_path,
@@ -1029,6 +1117,7 @@ class CombatAudioPanel(BaseTaskPanel):
             subtitle_path=subtitle_path,
             mkvmerge_path=self._mkvmerge_path,
             mux_backend=self._mux_backend,
+            voice_path=voice_path,
         )
 
     def _cleanup_preview_temp(self):
