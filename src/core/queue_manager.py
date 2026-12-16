@@ -71,9 +71,21 @@ class QueueManager:
         with open(self._path, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2, ensure_ascii=False)
 
-    def load(self) -> None:
+    def load(self, prune_completed: bool = False) -> None:
+        """从磁盘载入队列。
+
+        prune_completed=True 时丢弃上次会话已完成（COMPLETED）的任务并在有清理时
+        立刻回写，避免已完成项在队列里越积越多（Failed/Cancelled 保留）。
+        """
         if not os.path.exists(self._path):
             return
         with open(self._path, encoding="utf-8") as f:
             data = json.load(f)
-        self._tasks = [QueueTask.from_dict(d) for d in data.get("tasks", [])]
+        tasks = [QueueTask.from_dict(d) for d in data.get("tasks", [])]
+        if prune_completed:
+            kept = [t for t in tasks if t.status != TaskStatus.COMPLETED]
+            if len(kept) != len(tasks):
+                self._tasks = kept
+                self.save()
+                return
+        self._tasks = tasks

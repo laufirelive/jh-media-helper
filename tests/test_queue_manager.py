@@ -126,3 +126,40 @@ class TestQueueManager:
         mgr = QueueManager("/nonexistent/queue.json")
         mgr.load()
         assert len(mgr.tasks) == 0
+
+    def test_load_prune_completed_removes_completed_and_persists(self, tmp_path):
+        path = str(tmp_path / "queue.json")
+        mgr = QueueManager(path)
+        done = _make_task("/tmp/a.mp4")
+        done.status = TaskStatus.COMPLETED
+        pending = _make_task("/tmp/b.mp4")
+        failed = _make_task("/tmp/c.mp4")
+        failed.status = TaskStatus.FAILED
+        mgr.add_task(done)
+        mgr.add_task(pending)
+        mgr.add_task(failed)
+        mgr.save()
+
+        mgr2 = QueueManager(path)
+        mgr2.load(prune_completed=True)
+        ids = [t.id for t in mgr2.tasks]
+        assert ids == [pending.id, failed.id]
+
+        mgr3 = QueueManager(path)
+        mgr3.load()
+        assert [t.id for t in mgr3.tasks] == [pending.id, failed.id]
+
+
+    def test_load_without_prune_still_keeps_completed(self, tmp_path):
+        path = str(tmp_path / "queue.json")
+        mgr = QueueManager(path)
+        done = _make_task("/tmp/a.mp4")
+        done.status = TaskStatus.COMPLETED
+        mgr.add_task(done)
+        mgr.save()
+
+        mgr2 = QueueManager(path)
+        mgr2.load()
+        assert len(mgr2.tasks) == 1
+        assert mgr2.tasks[0].status == TaskStatus.COMPLETED
+

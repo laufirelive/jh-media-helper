@@ -35,7 +35,8 @@ class MainWindow(QMainWindow):
 
         self._encoder_registry = EncoderRegistry()
         self._queue_manager = QueueManager(get_queue_path())
-        self._queue_manager.load()
+        # 启动时清掉上次已完成的任务，避免队列越堆越多
+        self._queue_manager.load(prune_completed=True)
         self._preview_cache: PreviewCacheSession | None = PreviewCacheSession()
         try:
             self._preview_cache.start()
