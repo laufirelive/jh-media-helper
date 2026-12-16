@@ -1,4 +1,5 @@
-from src.core.config import CombatAudioConfig
+from src.core import config as config_module
+from src.core.config import CombatAudioConfig, default_thread_count
 
 
 def test_combat_audio_config_defaults():
@@ -12,7 +13,7 @@ def test_combat_audio_config_defaults():
     assert cfg.mix_enabled is True
     assert cfg.volume == 0.6
     assert cfg.boxed is False
-    assert cfg.thread_count == 1
+    assert cfg.thread_count == default_thread_count()
     assert cfg.audio_stream_index == 0
     assert cfg.audio_order == []
 
@@ -48,7 +49,7 @@ def test_combat_audio_config_from_dict_defaults():
     assert cfg.mix_enabled is True
     assert cfg.volume == 0.6
     assert cfg.boxed is False
-    assert cfg.thread_count == 1
+    assert cfg.thread_count == default_thread_count()
     assert cfg.audio_stream_index == 0
     assert cfg.audio_order == []
 
@@ -115,3 +116,29 @@ def test_combat_audio_config_empty_subtitle_path_normalizes_to_none():
     })
 
     assert restored.subtitle_path is None
+
+def test_default_thread_count_scales_with_cpu_and_is_clamped(monkeypatch):
+    monkeypatch.setattr(config_module.os, "cpu_count", lambda: 4)
+    assert default_thread_count() == 2
+    monkeypatch.setattr(config_module.os, "cpu_count", lambda: 12)
+    assert default_thread_count() == 6
+    monkeypatch.setattr(config_module.os, "cpu_count", lambda: 64)
+    assert default_thread_count() == 8
+    monkeypatch.setattr(config_module.os, "cpu_count", lambda: None)
+    assert default_thread_count() == 2
+
+
+def test_from_dict_honors_explicit_thread_count_and_falls_back_when_missing():
+    cfg = CombatAudioConfig.from_dict({"input_path": "/v.mp4", "audio_dir": "/a", "thread_count": 3})
+    assert cfg.thread_count == 3
+    cfg = CombatAudioConfig.from_dict({"input_path": "/v.mp4", "audio_dir": "/a", "thread_count": 0})
+    assert cfg.thread_count == default_thread_count()
+
+def test_voice_path_defaults_to_none_and_round_trips():
+    assert CombatAudioConfig(input_path="/v.mp4", audio_dir="/a").voice_path is None
+    assert CombatAudioConfig(input_path="/v.mp4", audio_dir="/a", voice_path="").voice_path is None
+    cfg = CombatAudioConfig(input_path="/v.mp4", audio_dir="/a", voice_path="/voice/line1.wav")
+    restored = CombatAudioConfig.from_dict(cfg.to_dict())
+    assert restored.voice_path == "/voice/line1.wav"
+    assert CombatAudioConfig.from_dict({"input_path": "/v.mp4", "audio_dir": "/a"}).voice_path is None
+

@@ -1,5 +1,15 @@
-from dataclasses import dataclass
+import os
+from dataclasses import dataclass, field
 from enum import Enum
+
+
+def default_thread_count() -> int:
+    """默认并行线程数：取逻辑 CPU 数的一半（AAC 编码单线程，超线程收益很低），限制在 2~8。"""
+    try:
+        cpu_count = os.cpu_count() or 4
+    except Exception:
+        cpu_count = 4
+    return max(2, min(cpu_count // 2, 8))
 
 
 class TaskType(Enum):
@@ -79,13 +89,14 @@ class CombatAudioConfig:
     mix_enabled: bool = True
     volume: float = 0.6
     boxed: bool = False
-    thread_count: int = 1
+    thread_count: int = field(default_factory=default_thread_count)
     audio_stream_index: int = 0
     audio_order: list[str] | None = None
     secondary_video_paths: list[str] | None = None
     subtitle_path: str | None = None
     mkvmerge_path: str | None = None
     mux_backend: str = "auto"
+    voice_path: str | None = None
 
     def __post_init__(self):
         if self.audio_order is None:
@@ -94,6 +105,8 @@ class CombatAudioConfig:
             self.secondary_video_paths = []
         if not self.subtitle_path:
             self.subtitle_path = None
+        if not self.voice_path:
+            self.voice_path = None
 
     def to_dict(self) -> dict:
         return {
@@ -110,6 +123,7 @@ class CombatAudioConfig:
             "subtitle_path": self.subtitle_path,
             "mkvmerge_path": self.mkvmerge_path,
             "mux_backend": self.mux_backend,
+            "voice_path": self.voice_path,
         }
 
     @classmethod
@@ -121,11 +135,12 @@ class CombatAudioConfig:
             mix_enabled=d.get("mix_enabled", True),
             volume=d.get("volume", 0.6),
             boxed=d.get("boxed", False),
-            thread_count=d.get("thread_count", 1),
+            thread_count=d.get("thread_count") or default_thread_count(),
             audio_stream_index=d.get("audio_stream_index", 0),
             audio_order=d.get("audio_order", []),
             secondary_video_paths=d.get("secondary_video_paths", []),
             subtitle_path=d.get("subtitle_path") or None,
             mkvmerge_path=d.get("mkvmerge_path"),
             mux_backend=d.get("mux_backend", "auto"),
+            voice_path=d.get("voice_path") or None,
         )

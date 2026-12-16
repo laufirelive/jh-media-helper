@@ -1179,8 +1179,8 @@ class TestNamedAudioOutputPaths:
 
             batch_dir = os.path.join(output_dir, "episode_01_mixed_20260507190000")
             assert paths == [
-                os.path.join(batch_dir, "01_bg one_mixed.aac"),
-                os.path.join(batch_dir, "02_name_mixed.aac"),
+                os.path.join(batch_dir, "01_bg one_mixed.m4a"),
+                os.path.join(batch_dir, "02_name_mixed.m4a"),
             ]
 
     def test_partial_audio_filenames_falls_back_for_unnamed_outputs(self):
@@ -1204,9 +1204,9 @@ class TestNamedAudioOutputPaths:
 
             batch_dir = os.path.join(output_dir, "episode_01_aligned_20260507190000")
             assert paths == [
-                os.path.join(batch_dir, "01_bg one_aligned.aac"),
-                os.path.join(batch_dir, "episode_01_aligned_01.aac"),
-                os.path.join(batch_dir, "episode_01_aligned_02.aac"),
+                os.path.join(batch_dir, "01_bg one_aligned.m4a"),
+                os.path.join(batch_dir, "episode_01_aligned_01.m4a"),
+                os.path.join(batch_dir, "episode_01_aligned_02.m4a"),
             ]
 
 
@@ -1257,8 +1257,8 @@ class TestResolveOutputPath:
             cfg = CombatAudioConfig(input_path=video_path, audio_dir="/audio", mix_enabled=True, boxed=False)
             paths = resolve_output_path(cfg, 2)
             assert len(paths) == 2
-            assert paths[0].endswith("episode_01_mixed_00.aac")
-            assert paths[1].endswith("episode_01_mixed_01.aac")
+            assert paths[0].endswith("episode_01_mixed_00.m4a")
+            assert paths[1].endswith("episode_01_mixed_01.m4a")
 
     def test_aligned_no_box(self):
         with tempfile.TemporaryDirectory() as d:
@@ -1266,8 +1266,8 @@ class TestResolveOutputPath:
             cfg = CombatAudioConfig(input_path=video_path, audio_dir="/audio", mix_enabled=False, boxed=False)
             paths = resolve_output_path(cfg, 2)
             assert len(paths) == 2
-            assert paths[0].endswith("episode_01_aligned_00.aac")
-            assert paths[1].endswith("episode_01_aligned_01.aac")
+            assert paths[0].endswith("episode_01_aligned_00.m4a")
+            assert paths[1].endswith("episode_01_aligned_01.m4a")
 
     def test_boxed(self):
         with tempfile.TemporaryDirectory() as d:

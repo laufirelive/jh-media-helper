@@ -1,3 +1,4 @@
+import math
 import os
 import re
 import shutil
@@ -19,6 +20,9 @@ from src.core.processors import combat_audio, pic_seq
 _FRAME_RE = re.compile(r"frame=\s*(\d+)")
 _OUT_TIME_RE = re.compile(r"out_time_(?:us|ms)=(\d+)")
 _MKVMERGE_PROGRESS_RE = re.compile(r"Progress:\s*(\d+)%")
+_LINE_SPLIT_RE = re.compile(r"[\r\n]+")
+# PyInstaller console=False 下避免每个子进程分配/闪烁控制台窗口
+CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 
 
 def parse_progress(line: str) -> int | None:
@@ -67,8 +71,12 @@ class FFmpegWorker(QThread):
         self._total_frames = total_frames
         self._cancel_event = threading.Event()
         self._process: subprocess.Popen | None = None
+        # 并行阶段的子进程也登记，取消时可一次性终止（否则只能等它们自然跑完）
+        self._active_processes: set[subprocess.Popen] = set()
+        self._process_lock = threading.Lock()
         self._last_ffmpeg_error_detail: str | None = None
         self._parallel_phase_failures: list[tuple[str, str]] = []
+        self._lufs_cache: dict[str, float | None] = {}
 
     def _emit_cancelled_if_needed(self) -> bool:
         """若已请求取消则发出 error 并返回 True（用于 Popen 前等阶段及时退出）。"""
@@ -77,18 +85,26 @@ class FFmpegWorker(QThread):
             return True
         return False
 
-    def _terminate_process(self) -> None:
-        """优先温和终止，超时后强制 kill，确保取消操作可见生效。"""
-        if self._process is None:
+    @staticmethod
+    def _terminate_one(process: subprocess.Popen) -> None:
+        if process.poll() is not None:
             return
-        if self._process.poll() is not None:
-            return
-        self._process.terminate()
+        process.terminate()
         try:
-            self._process.wait(timeout=1.0)
+            process.wait(timeout=1.0)
         except subprocess.TimeoutExpired:
-            self._process.kill()
-            self._process.wait(timeout=1.0)
+            process.kill()
+            process.wait(timeout=1.0)
+
+    def _terminate_process(self) -> None:
+        """优先温和终止，超时后强制 kill，确保取消操作可见生效（含并行阶段的所有子进程）。"""
+        targets: list[subprocess.Popen] = []
+        if self._process is not None:
+            targets.append(self._process)
+        with self._process_lock:
+            targets.extend(p for p in self._active_processes if p is not self._process)
+        for process in targets:
+            self._terminate_one(process)
 
     @staticmethod
     def _is_progress_noise_line(line: str) -> bool:
@@ -197,19 +213,23 @@ class FFmpegWorker(QThread):
         progress_callback=None,
         track_main_process: bool = True,
         success_returncodes: tuple[int, ...] = (0,),
+        detail_out: list[str] | None = None,
     ) -> bool:
         effective_cmd = self._with_progress_args(cmd)
         command_name = self._command_basename(effective_cmd)
-        is_ffmpeg = command_name == "ffmpeg"
         is_mkvmerge = command_name == "mkvmerge"
         error_tail: deque[str] = deque(maxlen=8)
-        stdout_target = subprocess.PIPE if is_ffmpeg or is_mkvmerge else subprocess.DEVNULL
+        # ffmpeg 不需要不读的 stdout；mkvmerge 的进度走 stdout
+        stdout_target = subprocess.PIPE if is_mkvmerge else subprocess.DEVNULL
         stderr_target = subprocess.STDOUT if is_mkvmerge else subprocess.PIPE
         process = subprocess.Popen(
             effective_cmd,
             stdout=stdout_target,
             stderr=stderr_target,
+            creationflags=CREATE_NO_WINDOW,
         )
+        with self._process_lock:
+            self._active_processes.add(process)
         if track_main_process:
             self._process = process
 
@@ -218,15 +238,10 @@ class FFmpegWorker(QThread):
             output_stream = process.stdout if is_mkvmerge else process.stderr
             for raw_line in output_stream:
                 if self._cancel_event.is_set():
-                    process.terminate()
-                    try:
-                        process.wait(timeout=1.0)
-                    except subprocess.TimeoutExpired:
-                        process.kill()
-                        process.wait(timeout=1.0)
+                    self._terminate_one(process)
                     return False
                 decoded = raw_line.decode("utf-8", errors="replace")
-                for chunk in re.split(r"[\r\n]+", decoded):
+                for chunk in _LINE_SPLIT_RE.split(decoded):
                     line = chunk.strip()
                     if not line:
                         continue
@@ -256,8 +271,12 @@ class FFmpegWorker(QThread):
             detail = "\n".join(error_tail).strip()
             if track_main_process:
                 self._last_ffmpeg_error_detail = detail or None
+            if detail_out is not None:
+                detail_out.append(detail)
             return process.returncode in success_returncodes
         finally:
+            with self._process_lock:
+                self._active_processes.discard(process)
             if track_main_process and self._process is process:
                 self._process = None
 
@@ -313,16 +332,21 @@ class FFmpegWorker(QThread):
         if base_duration <= 0:
             self.error.emit("无法获取输入时长")
             return
+        voice_path = config.voice_path or None
+        if voice_path and config.boxed and not is_audio:
+            self.error.emit("封装为 MKV 时暂不支持语音混音，请取消封装或清除语音音频")
+            return
+        voice_mode = bool(voice_path)
         # 无音轨视频无法与原片混音，等价于关闭混音（避免 base_audio 为空仍走混音阶段）
         mix_effective = config.mix_enabled and has_audio_streams
-        # 无视频原音时背景音乐只裁到不超过片长，不循环拉长
-        loop_short_bgm = has_audio_streams
+        # 有原音或语音时背景音乐循环铺满片长；仅无音轨且无语音时才只裁不循环
+        loop_short_bgm = has_audio_streams or voice_mode
         phase_labels: list[str] = []
         if mix_effective:
-            phase_labels.append("提取音频")
-        phase_labels.append("调整时长")
-        if mix_effective:
-            phase_labels.append("混音")
+            phase_labels.append("提取原音")
+        if voice_mode:
+            phase_labels.append("处理语音")
+        phase_labels.append("混音导出" if (mix_effective or voice_mode) else "调整时长")
         if config.boxed and not is_audio:
             phase_labels.append("封装MKV")
         phase_total = max(len(phase_labels), 1)
@@ -334,120 +358,183 @@ class FFmpegWorker(QThread):
                 return f"{desc} — {filename}"
             return desc
 
-        # Phase 1: Extract base audio (only when mixing is needed)
+        # Phase 1: 提取原音（仅视频输入且需要混音时）并测量原音响度（每任务一次，所有 BGM 共用）
         base_audio = None
+        base_lufs = None
         if mix_effective:
             phase_idx += 1
-            self.progress.emit(0, 100, phase_desc(phase_idx, "提取音频"))
+            desc = phase_desc(phase_idx, "提取原音")
+            self.progress.emit(0, 100, desc)
             if self._emit_cancelled_if_needed():
                 return
             if is_audio:
                 base_audio = config.input_path
-            elif has_audio_streams:
+            else:
                 base_audio = os.path.join(tmp_dir, "extracted.m4a")
                 cmd = combat_audio.build_extract_command(
                     config.input_path, config.audio_stream_index, base_audio,
                 )
-                if not self._exec_ffmpeg(
-                    cmd,
-                    progress_total=base_duration,
-                    progress_desc=phase_desc(phase_idx, "提取音频"),
-                ):
+                if not self._exec_ffmpeg(cmd, progress_total=base_duration, progress_desc=desc):
                     if self._cancel_event.is_set():
                         self.error.emit("已取消")
                         return
                     self.error.emit(self._compose_error_message("音频提取失败", self._last_ffmpeg_error_detail))
                     return
-            self.progress.emit(100, 100, phase_desc(phase_idx, "提取音频"))
+            base_lufs = self._cached_loudness(base_audio)
+            if self._emit_cancelled_if_needed():
+                return
+            self.progress.emit(100, 100, desc)
 
         if self._emit_cancelled_if_needed():
             return
 
-        # Phase 2: Adjust duration (parallel)
-        phase_idx += 1
-        adjusted_dir = os.path.join(tmp_dir, "adjusted")
-        os.makedirs(adjusted_dir)
-        adjusted_paths = self._parallel_phase(
-            config,
-            audio_files,
-            audio_files,
-            phase_idx,
-            phase_total,
-            (base_duration, loop_short_bgm),
-            adjusted_dir,
-            "调整时长",
-            self._adjust_one,
-        )
-        if adjusted_paths is None:
+        # Phase: 处理语音（探测时长、测响度、按规则切段；尾段需循环时先切出实体切片）
+        segments: list = []
+        voice_lufs = None
+        voice_tail_path = None
+        if voice_mode:
+            phase_idx += 1
+            desc = phase_desc(phase_idx, "处理语音")
+            self.progress.emit(0, 100, desc)
+            if self._emit_cancelled_if_needed():
+                return
+            voice_duration = combat_audio.probe_duration(voice_path)
+            if voice_duration <= 0:
+                self.error.emit(f"无法获取语音音频时长: {voice_path}")
+                return
+            voice_lufs = self._cached_loudness(voice_path)
+            segments = combat_audio.plan_voice_segments(voice_duration, base_duration)
+            if not segments:
+                self.error.emit(f"语音音频时长无效: {voice_path}")
+                return
+            for segment in segments:
+                if segment.loop and segment.start_seconds > 0.0:
+                    voice_tail_path = os.path.join(tmp_dir, "voice_tail.m4a")
+                    cmd = combat_audio.build_slice_command(voice_path, segment.start_seconds, voice_tail_path)
+                    if not self._exec_ffmpeg(cmd):
+                        if self._cancel_event.is_set():
+                            self.error.emit("已取消")
+                            return
+                        self.error.emit(self._compose_error_message("语音尾段切分失败", self._last_ffmpeg_error_detail))
+                        return
+                    break
+            if self._emit_cancelled_if_needed():
+                return
+            self.progress.emit(100, 100, desc)
+
+        if self._emit_cancelled_if_needed():
             return
 
-        adjusted_items = [
-            (name, adj) for name, adj in zip(audio_files, adjusted_paths)
-            if adj is not None
-        ]
-
-        # Phase 3: Mix (parallel, only if mix_effective)
-        if mix_effective:
-            phase_idx += 1
-            mixed_dir = os.path.join(tmp_dir, "mixed")
-            os.makedirs(mixed_dir)
-            items_with_adjusted = adjusted_items
-            display_for_mix = [name for name, _ in items_with_adjusted]
-            mixed_paths = self._parallel_phase(
-                config, items_with_adjusted, display_for_mix, phase_idx, phase_total,
-                (base_audio, base_duration), mixed_dir, "混音",
-                lambda cfg, item, idx, mix_input, out_dir, progress_cb=None: self._mix_one(
-                    cfg, item, idx, mix_input, out_dir, progress_cb=progress_cb
-                ),
-            )
-            if mixed_paths is None:
-                return
-            final_items = [
-                (name, path) for name, path in zip(display_for_mix, mixed_paths)
-                if path is not None
-            ]
+        # 任务列表：无语音时每个 BGM 一个任务；有语音时每个 (BGM × 语音段) 一个任务
+        jobs: list[dict] = []
+        if voice_mode:
+            for bgm in audio_files:
+                stem = os.path.splitext(bgm)[0]
+                for seg_index, segment in enumerate(segments, start=1):
+                    jobs.append({
+                        "bgm": bgm,
+                        "segment": segment,
+                        "display": f"{bgm} 语音{seg_index}",
+                        "stem": f"{stem}_v{seg_index:02d}.aac",
+                    })
         else:
-            final_items = adjusted_items
+            jobs = [{"bgm": bgm, "segment": None, "display": bgm, "stem": bgm} for bgm in audio_files]
+        display_names = [job["display"] for job in jobs]
+
+        # Phase: 每任务一条 ffmpeg 完成「对齐 + 静态响度混音 + 输出 m4a」
+        phase_idx += 1
+        fused_label = "混音导出" if (mix_effective or voice_mode) else "调整时长"
+        naming_config = replace(config, mix_enabled=(mix_effective or voice_mode))
+        final_audio_dir = os.path.join(tmp_dir, "final")
+        if config.boxed and not is_audio:
+            os.makedirs(final_audio_dir, exist_ok=True)
+            output_paths = [
+                os.path.join(final_audio_dir, f"final_{i:02d}.m4a") for i in range(len(jobs))
+            ]
+            output_dir = None
+        else:
+            output_paths = combat_audio.resolve_output_path(
+                naming_config,
+                audio_count=len(jobs),
+                audio_filenames=[job["stem"] for job in jobs],
+            )
+            if not output_paths:
+                self.error.emit("未生成任何输出音频")
+                return
+            output_dir = os.path.dirname(output_paths[0])
+            os.makedirs(output_dir, exist_ok=True)
+
+        ctx = {
+            "base_audio": base_audio,
+            "base_duration": base_duration,
+            "base_lufs": base_lufs,
+            "mix": mix_effective,
+            "volume": config.volume,
+            "loop_short_audio": loop_short_bgm,
+            "output_paths": output_paths,
+            "voice": voice_mode,
+            "voice_path": voice_path,
+            "voice_lufs": voice_lufs,
+            "voice_tail_path": voice_tail_path,
+        }
+        processed_paths = self._parallel_phase(
+            config,
+            jobs,
+            display_names,
+            phase_idx,
+            phase_total,
+            ctx,
+            output_dir or os.path.dirname(output_paths[0]),
+            fused_label,
+            self._fused_one,
+        )
+        if processed_paths is None:
+            self._remove_dir_if_empty(output_dir)
+            return
+
+        final_items = [
+            (name, path) for name, path in zip(display_names, processed_paths) if path is not None
+        ]
+        failures = list(self._parallel_phase_failures)
+        if failures:
+            detail_lines = [f"{name}: {reason}" for name, reason in failures[:5]]
+            if len(failures) > 5:
+                detail_lines.append(f"... 共 {len(failures)} 个失败项")
+            if final_items:
+                summary = f"有 {len(failures)} 项处理失败，已输出 {len(final_items)}/{len(jobs)} 项"
+            else:
+                summary = "未生成任何输出音频"
+            self.error.emit(self._compose_error_message(summary, "\n".join(detail_lines)))
+            self._remove_dir_if_empty(output_dir)
+            return
 
         final_audio_filenames = [name for name, _ in final_items]
         final_paths = [path for _, path in final_items]
         if not final_paths:
-            if self._parallel_phase_failures:
-                detail_lines = [
-                    f"{name}: {reason}" for name, reason in self._parallel_phase_failures[:5]
-                ]
-                if len(self._parallel_phase_failures) > 5:
-                    detail_lines.append(f"... 共 {len(self._parallel_phase_failures)} 个失败项")
-                self.error.emit(
-                    self._compose_error_message(
-                        "未生成任何输出音频",
-                        "\n".join(detail_lines),
-                    )
-                )
-            else:
-                self.error.emit("未生成任何输出音频")
+            self.error.emit("未生成任何输出音频")
+            self._remove_dir_if_empty(output_dir)
             return
 
         if self._emit_cancelled_if_needed():
             return
 
-        # Phase 4: Mux to MKV (optional)；输出文件名后缀与是否实际混音一致
-        output_paths = combat_audio.resolve_output_path(
-            replace(config, mix_enabled=mix_effective),
-            audio_count=len(final_paths),
-            audio_filenames=final_audio_filenames,
-        )
+        # Phase: 封装MKV (optional)
         if config.boxed and not is_audio:
             phase_idx += 1
+            mkv_output_paths = combat_audio.resolve_output_path(
+                naming_config,
+                audio_count=len(final_paths),
+                audio_filenames=final_audio_filenames,
+            )
             videos_to_mux = [config.input_path] + list(config.secondary_video_paths or [])
-            if not output_paths or len(output_paths) != len(videos_to_mux):
+            if not mkv_output_paths or len(mkv_output_paths) != len(videos_to_mux):
                 self.error.emit(
-                    f"MKV 输出数量异常：需要 {len(videos_to_mux)} 个，实际 {len(output_paths)} 个"
+                    f"MKV 输出数量异常：需要 {len(videos_to_mux)} 个，实际 {len(mkv_output_paths)} 个"
                 )
                 return
-            out_dir = os.path.dirname(output_paths[0])
+            out_dir = os.path.dirname(mkv_output_paths[0])
             os.makedirs(out_dir, exist_ok=True)
-            mux_jobs = list(zip(videos_to_mux, output_paths))
+            mux_jobs = list(zip(videos_to_mux, mkv_output_paths))
             mux_backend, mkvmerge_path = resolve_mux_backend(config.mux_backend, config.mkvmerge_path)
             mux_total = max(len(mux_jobs), 1)
             for idx, (video_path, output_path) in enumerate(mux_jobs, start=1):
@@ -491,29 +578,20 @@ class FFmpegWorker(QThread):
                     self.error.emit(self._compose_error_message(summary, self._last_ffmpeg_error_detail))
                     return
                 self.progress.emit(100, 100, desc)
-            self.finished.emit(out_dir if len(output_paths) > 1 else output_paths[0])
+            self.finished.emit(out_dir if len(mkv_output_paths) > 1 else mkv_output_paths[0])
         else:
-            # Export final audio files to user-facing AAC outputs.
-            out_dir = os.path.dirname(output_paths[0])
-            os.makedirs(out_dir, exist_ok=True)
-            for i, src in enumerate(final_paths):
-                if i < len(output_paths):
-                    cmd = combat_audio.build_export_aac_command(src, output_paths[i])
-                    if not self._exec_ffmpeg(cmd):
-                        if self._cancel_event.is_set():
-                            self.error.emit("已取消")
-                            return
-                        self.error.emit(self._compose_error_message("导出最终音频失败", self._last_ffmpeg_error_detail))
-                        return
-            self.finished.emit(out_dir)
+            self.finished.emit(output_dir)
 
     def _parallel_phase(self, config, items, display_names, phase_index, phase_total, extra_arg, out_dir, phase_name, func):
         """Run a phase in parallel using ThreadPoolExecutor.
+
         items: actual work items (str or tuple)
         display_names: list of filenames for progress display (same length as items)
-        Returns list of output paths or None on cancel."""
+        失败项自动串行重试一次；仍失败的记入 self._parallel_phase_failures。
+        Returns list of output paths（失败项为 None），整阶段被取消时返回 None。
+        """
         results = [None] * len(items)
-        failures: list[tuple[str, str]] = []
+        failure_details: dict[int, str] = {}
         completed = 0
         item_total = max(len(items), 1)
         item_progress = [0] * len(items)
@@ -541,70 +619,185 @@ class FFmpegWorker(QThread):
                 progress_cb=lambda pct: update_item_progress(idx, pct),
             )
 
-        with ThreadPoolExecutor(max_workers=config.thread_count) as pool:
+        def display_name(idx: int) -> str:
+            return display_names[idx] if idx < len(display_names) else f"item_{idx}"
+
+        def record_success(idx: int, path: str, *, count_completed: bool = True) -> None:
+            nonlocal completed
+            update_item_progress(idx, 100)
+            results[idx] = path
+            if count_completed:
+                completed += 1
+            pct = int(completed / item_total * 100)
+            self.progress.emit(
+                pct, 100,
+                f"[{phase_index}/{phase_total}] {phase_name} - {display_names[idx]}",
+            )
+
+        def record_failure(idx: int, exc: Exception) -> None:
+            nonlocal completed
+            item_progress[idx] = 100
+            completed += 1
+            failure_details[idx] = str(exc).strip() or exc.__class__.__name__
+
+        def collect_failures() -> list[tuple[str, str]]:
+            return [(display_name(i), failure_details[i]) for i in sorted(failure_details)]
+
+        cancelled = False
+        pool = ThreadPoolExecutor(max_workers=max(int(config.thread_count), 1))
+        try:
             futures = {pool.submit(do_one, i, item): i for i, item in enumerate(items)}
             for future in as_completed(futures):
                 if self._cancel_event.is_set():
+                    cancelled = True
+                    self._terminate_process()
                     pool.shutdown(wait=False, cancel_futures=True)
-                    self.error.emit("已取消")
-                    self._parallel_phase_failures = failures
-                    return None
+                    break
+                idx = futures[future]
                 try:
-                    idx, path = future.result()
+                    _, path = future.result()
                 except Exception as exc:
-                    idx = futures[future]
-                    display_name = display_names[idx] if idx < len(display_names) else f"item_{idx}"
-                    detail = str(exc).strip() or exc.__class__.__name__
-                    failures.append((display_name, detail))
-                    completed += 1
+                    record_failure(idx, exc)
                     continue
-                update_item_progress(idx, 100)
-                results[idx] = path
-                completed += 1
-                pct = int(completed / item_total * 100)
-                self.progress.emit(
-                    pct, 100,
-                    f"[{phase_index}/{phase_total}] {phase_name} - {display_names[idx]}",
-                )
-        self._parallel_phase_failures = failures
+                record_success(idx, path)
+        finally:
+            pool.shutdown(wait=True, cancel_futures=True)
+
+        if cancelled or self._cancel_event.is_set():
+            self._parallel_phase_failures = collect_failures()
+            self.error.emit("已取消")
+            return None
+
+        # 失败项串行重试一次（多数偶发失败一次即过），仍失败则上报
+        for idx in sorted(list(failure_details)):
+            if self._cancel_event.is_set():
+                self._parallel_phase_failures = collect_failures()
+                self.error.emit("已取消")
+                return None
+            self.progress.emit(
+                int(completed / item_total * 100), 100,
+                f"[{phase_index}/{phase_total}] {phase_name} - 重试 {display_name(idx)}",
+            )
+            try:
+                _, path = do_one(idx, items[idx])
+            except Exception as exc:
+                failure_details[idx] = str(exc).strip() or exc.__class__.__name__
+                continue
+            failure_details.pop(idx, None)
+            record_success(idx, path, count_completed=False)
+
+        self._parallel_phase_failures = collect_failures()
         return results
 
-    def _adjust_one(self, config, filename, idx, duration_and_loop, out_dir, progress_cb=None):
-        """将单条背景音乐对齐基准时长（可禁止循环以适配无原音视频）。"""
-        base_duration, loop_short_audio = duration_and_loop
-        audio_path = os.path.join(config.audio_dir, filename)
-        bg_duration = combat_audio.probe_duration(audio_path)
-        output_path = os.path.join(out_dir, f"adjusted_{idx:02d}.m4a")
-        cmd = combat_audio.build_duration_adjust_command(
-            audio_path,
-            base_duration,
-            bg_duration,
-            output_path,
-            loop_short_audio=loop_short_audio,
-        )
-        output_duration = base_duration if (bg_duration >= base_duration or loop_short_audio) else bg_duration
-        if not self._run_ffmpeg_process(
-            cmd,
-            progress_total=output_duration,
-            progress_callback=progress_cb,
-            track_main_process=False,
-        ):
-            raise RuntimeError(f"时长调整失败: {filename}")
-        return output_path
+    @staticmethod
+    def _remove_dir_if_empty(path: str | None) -> None:
+        """失败/取消后清掉空的输出子目录，避免留下空文件夹。"""
+        if not path:
+            return
+        try:
+            if os.path.isdir(path) and not os.listdir(path):
+                os.rmdir(path)
+        except OSError:
+            pass
 
-    def _mix_one(self, config, item, idx, mix_input, out_dir, progress_cb=None):
-        """Mix one adjusted audio with base audio."""
-        filename, adjusted_path = item
-        base_audio, base_duration = mix_input
-        output_path = os.path.join(out_dir, f"mixed_{idx:02d}.m4a")
-        cmd = combat_audio.build_mix_command(
-            base_audio, adjusted_path, config.volume, output_path,
-        )
+    def _cached_loudness(self, path: str) -> float | None:
+        """同一任务内按路径缓存 ebur128 测值（BGM 多段复用、原音/语音各测一次）。"""
+        if path not in self._lufs_cache:
+            self._lufs_cache[path] = combat_audio.measure_integrated_loudness(path)
+        return self._lufs_cache[path]
+
+    def _fused_one(self, config, job, idx, ctx, out_dir, progress_cb=None):
+        """单条 ffmpeg 完成一项输出：对齐/裁切 +（可选）静态响度混音（含第三轨语音），直接输出 m4a。"""
+        bgm = job["bgm"]
+        audio_path = os.path.join(config.audio_dir, bgm)
+        bg_duration = combat_audio.probe_duration(audio_path)
+        if bg_duration <= 0:
+            raise RuntimeError(f"无法读取音频时长: {bgm}")
+        output_path = ctx["output_paths"][idx]
+
+        if ctx["voice"]:
+            segment = job["segment"]
+            tracks: list[combat_audio.MixTrack] = []
+            if ctx["mix"]:
+                # 原音：以语音为基准，volume(0~1) 仍按 20log10(volume) 做相对衰减（默认 0.6 ≈ -4.4 dB）
+                base_target = combat_audio.VOICE_LEVEL_LUFS + 20 * math.log10(max(float(ctx["volume"]), 0.01))
+                tracks.append(combat_audio.MixTrack(
+                    ctx["base_audio"], "base", base_target, ctx["base_lufs"],
+                ))
+            tracks.append(combat_audio.MixTrack(
+                audio_path,
+                "bgm",
+                combat_audio.VOICE_BGM_LEVEL_LUFS,
+                self._cached_loudness(audio_path),
+                stream_loop=bg_duration < ctx["base_duration"],
+            ))
+            if segment.loop and segment.start_seconds > 0.0:
+                voice_source = ctx["voice_tail_path"]
+                voice_loop = True
+            else:
+                voice_source = ctx["voice_path"]
+                voice_loop = bool(segment.loop)
+            tracks.append(combat_audio.MixTrack(
+                voice_source,
+                "voice",
+                combat_audio.VOICE_LEVEL_LUFS,
+                ctx["voice_lufs"],
+                stream_loop=voice_loop,
+                start_seconds=0.0 if voice_loop else segment.start_seconds,
+            ))
+            cmd = combat_audio.build_fused_multi_mix_command(
+                tracks, output_path, duration=ctx["base_duration"],
+            )
+            progress_total = ctx["base_duration"]
+            action = "混音导出"
+        elif ctx["mix"]:
+            bg_lufs = self._cached_loudness(audio_path)
+            cmd = combat_audio.build_fused_mix_command(
+                ctx["base_audio"],
+                audio_path,
+                output_path,
+                duration=ctx["base_duration"],
+                volume=ctx["volume"],
+                base_lufs=ctx["base_lufs"],
+                bg_lufs=bg_lufs,
+                bg_duration=bg_duration,
+                loop_short_audio=ctx["loop_short_audio"],
+            )
+            progress_total = ctx["base_duration"]
+            action = "混音导出"
+        else:
+            cmd = combat_audio.build_fused_adjust_command(
+                audio_path,
+                output_path,
+                duration=ctx["base_duration"],
+                bg_duration=bg_duration,
+                loop_short_audio=ctx["loop_short_audio"],
+            )
+            progress_total = (
+                bg_duration
+                if bg_duration < ctx["base_duration"] and not ctx["loop_short_audio"]
+                else ctx["base_duration"]
+            )
+            action = "调整时长"
+
+        detail: list[str] = []
         if not self._run_ffmpeg_process(
             cmd,
-            progress_total=base_duration,
+            progress_total=progress_total,
             progress_callback=progress_cb,
             track_main_process=False,
+            detail_out=detail,
         ):
-            raise RuntimeError(f"混音失败: {filename}")
+            try:
+                if os.path.exists(output_path):
+                    os.remove(output_path)
+            except OSError:
+                pass
+            tail = (detail[0] if detail else "").strip()
+            message = f"{action}失败: {job['display']}"
+            if self._cancel_event.is_set():
+                raise RuntimeError(message)
+            if tail:
+                message = f"{message}\n\n{tail}"
+            raise RuntimeError(message)
         return output_path

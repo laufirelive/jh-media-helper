@@ -1,5 +1,8 @@
+import os
 import subprocess
 import tempfile
+
+import pytest
 
 from src.core.config import CombatAudioConfig, TaskType
 from src.core.external_tools import MuxBackend
@@ -103,7 +106,7 @@ class TestWorkerProgress:
     def test_exec_ffmpeg_adds_machine_readable_progress_flags(self, monkeypatch):
         calls = {}
 
-        def fake_popen(cmd, stdout=None, stderr=None):
+        def fake_popen(cmd, stdout=None, stderr=None, **kwargs):
             calls["cmd"] = cmd
             return _FakeProcess(raise_timeout=False)
 
@@ -189,7 +192,7 @@ class TestWorkerProgress:
     def test_exec_non_ffmpeg_non_mkvmerge_does_not_pipe_unread_stdout(self, monkeypatch):
         calls = {}
 
-        def fake_popen(cmd, stdout=None, stderr=None):
+        def fake_popen(cmd, stdout=None, stderr=None, **kwargs):
             calls["stdout"] = stdout
             calls["stderr"] = stderr
             return _FakeProcess(raise_timeout=False)
@@ -212,7 +215,7 @@ class TestWorkerProgress:
         )
         calls = {}
 
-        def fake_popen(cmd, stdout=None, stderr=None):
+        def fake_popen(cmd, stdout=None, stderr=None, **kwargs):
             calls["stdout"] = stdout
             calls["stderr"] = stderr
             return fake
@@ -313,11 +316,12 @@ class TestWorkerProgress:
         monkeypatch.setattr("src.worker.ffmpeg_worker.combat_audio.probe_duration", lambda path: 20.0)
         monkeypatch.setattr("src.worker.ffmpeg_worker.combat_audio.build_extract_command", lambda *args, **kwargs: ["ffmpeg"])
         monkeypatch.setattr("src.worker.ffmpeg_worker.combat_audio.build_mux_command", lambda *args, **kwargs: ["ffmpeg"])
+        monkeypatch.setattr("src.worker.ffmpeg_worker.combat_audio.measure_integrated_loudness", lambda path: -20.0)
         monkeypatch.setattr("src.worker.ffmpeg_worker.combat_audio.resolve_output_path", lambda *args, **kwargs: ["/tmp/out.mkv"])
         monkeypatch.setattr(
             FFmpegWorker,
             "_parallel_phase",
-            lambda self, *args, **kwargs: ["/tmp/mixed_00.m4a"],
+            lambda self, *args, **kwargs: ["/tmp/final_00.aac"],
         )
 
         def fake_exec(self, cmd, *, progress_total=None, progress_desc="处理中", success_returncodes=(0,)):
@@ -338,9 +342,9 @@ class TestWorkerProgress:
         with tempfile.TemporaryDirectory() as tmp_dir:
             worker._combat_audio_pipeline(config, False, ["bg.aac"], 1, tmp_dir)
 
+        assert exec_calls[0][2] == "[1/3] 提取原音"
         assert exec_calls[1][1] == 20.0
-        assert exec_calls[1][2] == "[4/4] 封装MKV part 1/1 — in.mkv"
-
+        assert exec_calls[1][2] == "[3/3] 封装MKV part 1/1 — in.mkv"
     def test_combat_audio_pipeline_muxes_main_and_secondary_videos_with_mkvmerge(self, monkeypatch):
         worker = FFmpegWorker(TaskType.COMBAT_AUDIO, {}, encoder_registry=None)
         exec_calls = []
@@ -369,6 +373,7 @@ class TestWorkerProgress:
         monkeypatch.setattr("src.worker.ffmpeg_worker.combat_audio.probe_duration", lambda path: 20.0)
         monkeypatch.setattr("src.worker.ffmpeg_worker.combat_audio.build_extract_command", lambda *args, **kwargs: ["ffmpeg", "extract"])
         monkeypatch.setattr("src.worker.ffmpeg_worker.combat_audio.build_mkvmerge_mux_command", fake_build_mkvmerge)
+        monkeypatch.setattr("src.worker.ffmpeg_worker.combat_audio.measure_integrated_loudness", lambda path: -20.0)
         monkeypatch.setattr("src.worker.ffmpeg_worker.combat_audio.resolve_output_path", lambda *args, **kwargs: [
             "/tmp/out/in-part1.mkv",
             "/tmp/out/in-part2.mkv",
@@ -381,7 +386,7 @@ class TestWorkerProgress:
         monkeypatch.setattr(
             FFmpegWorker,
             "_parallel_phase",
-            lambda self, *args, **kwargs: ["/tmp/mixed_00.m4a", "/tmp/mixed_01.m4a"],
+            lambda self, *args, **kwargs: ["/tmp/final_00.aac", "/tmp/final_01.aac"],
         )
 
         def fake_exec(self, cmd, *, progress_total=None, progress_desc="处理中", success_returncodes=(0,)):
@@ -403,12 +408,12 @@ class TestWorkerProgress:
         with tempfile.TemporaryDirectory() as tmp_dir:
             worker._combat_audio_pipeline(config, False, ["bg1.aac", "bg2.aac"], 2, tmp_dir)
 
-        final_paths = ["/tmp/mixed_00.m4a", "/tmp/mixed_01.m4a"]
+        final_paths = ["/tmp/final_00.aac", "/tmp/final_01.aac"]
         assert exec_calls == [
-            (["ffmpeg", "extract"], 20.0, "[1/4] 提取音频", (0,)),
-            (["mkvmerge", "/tmp/in.mkv", "/tmp/out/in-part1.mkv"], 20.0, "[4/4] 封装MKV part 1/3 — in.mkv", (0, 1)),
-            (["mkvmerge", "/tmp/part2.mkv", "/tmp/out/in-part2.mkv"], 20.0, "[4/4] 封装MKV part 2/3 — part2.mkv", (0, 1)),
-            (["mkvmerge", "/tmp/part3.mkv", "/tmp/out/in-part3.mkv"], 20.0, "[4/4] 封装MKV part 3/3 — part3.mkv", (0, 1)),
+            (["ffmpeg", "extract"], 20.0, "[1/3] 提取原音", (0,)),
+            (["mkvmerge", "/tmp/in.mkv", "/tmp/out/in-part1.mkv"], 20.0, "[3/3] 封装MKV part 1/3 — in.mkv", (0, 1)),
+            (["mkvmerge", "/tmp/part2.mkv", "/tmp/out/in-part2.mkv"], 20.0, "[3/3] 封装MKV part 2/3 — part2.mkv", (0, 1)),
+            (["mkvmerge", "/tmp/part3.mkv", "/tmp/out/in-part3.mkv"], 20.0, "[3/3] 封装MKV part 3/3 — part3.mkv", (0, 1)),
         ]
         assert mkvmerge_calls == [
             ("/usr/bin/mkvmerge", "/tmp/in.mkv", final_paths, "/tmp/out/in-part1.mkv", True),
@@ -417,7 +422,6 @@ class TestWorkerProgress:
         ]
         assert probe_calls == ["/tmp/in.mkv", "/tmp/in.mkv", "/tmp/part2.mkv", "/tmp/part3.mkv"]
         assert finished == ["/tmp/out"]
-
     def test_combat_audio_pipeline_errors_when_boxed_output_paths_fewer_than_videos(self, monkeypatch):
         worker = FFmpegWorker(TaskType.COMBAT_AUDIO, {}, encoder_registry=None)
         errors = []
@@ -638,32 +642,145 @@ class TestWorkerProgress:
             ("/tmp/part2.mkv", "/tmp/out/in-part2.mkv", "/tmp/caption.ass"),
         ]
 
-    def test_mix_phase_uses_original_input_duration_instead_of_probe_from_temp_aac(self, monkeypatch):
+    def test_fused_one_mixes_single_process_and_passes_measurements(self, monkeypatch):
         worker = FFmpegWorker(TaskType.COMBAT_AUDIO, {}, encoder_registry=None)
         run_calls = []
+        captured = {}
 
-        monkeypatch.setattr("src.worker.ffmpeg_worker.combat_audio.build_mix_command", lambda *args, **kwargs: ["ffmpeg"])
         monkeypatch.setattr("src.worker.ffmpeg_worker.combat_audio.probe_duration", lambda path: 1440.0)
+        monkeypatch.setattr("src.worker.ffmpeg_worker.combat_audio.measure_integrated_loudness", lambda path: -24.0)
 
-        def fake_run_ffmpeg_process(self, cmd, *, progress_total=None, progress_desc="处理中", progress_callback=None, track_main_process=True):
-            run_calls.append(progress_total)
-            if progress_callback is not None:
-                progress_callback(50)
+        def fake_build(*args, **kwargs):
+            captured["args"] = args
+            captured["kwargs"] = kwargs
+            return ["ffmpeg", "fused"]
+
+        monkeypatch.setattr("src.worker.ffmpeg_worker.combat_audio.build_fused_mix_command", fake_build)
+
+        def fake_run(self, cmd, *, progress_total=None, progress_desc="处理中", progress_callback=None, track_main_process=True, detail_out=None):
+            run_calls.append((track_main_process, progress_total))
             return True
 
-        monkeypatch.setattr(FFmpegWorker, "_run_ffmpeg_process", fake_run_ffmpeg_process)
+        monkeypatch.setattr(FFmpegWorker, "_run_ffmpeg_process", fake_run)
 
-        output = worker._mix_one(
-            config=type("Cfg", (), {"volume": 0.6})(),
-            item=("bg.aac", "/tmp/adjusted.aac"),
+        ctx = {
+            "base_audio": "/tmp/extracted.m4a",
+            "base_duration": 3600.0,
+            "base_lufs": -22.0,
+            "mix": True,
+            "volume": 0.6,
+            "loop_short_audio": True,
+            "output_paths": ["/tmp/out/01_bg_mixed.aac"],
+            "voice": False,
+            "voice_path": None,
+            "voice_lufs": None,
+            "voice_tail_path": None,
+        }
+        output = worker._fused_one(
+            config=type("Cfg", (), {"audio_dir": "/tmp"})(),
+            job={"bgm": "bg.aac", "segment": None, "display": "bg.aac", "stem": "bg.aac"},
             idx=0,
-            mix_input=("/tmp/extracted.aac", 3600.0),
-            out_dir="/tmp",
+            ctx=ctx,
+            out_dir="/tmp/out",
         )
 
-        assert output == "/tmp/mixed_00.m4a"
-        assert run_calls == [3600.0]
+        assert output == "/tmp/out/01_bg_mixed.aac"
+        assert run_calls == [(False, 3600.0)]
+        assert captured["args"][0] == "/tmp/extracted.m4a"
+        assert captured["args"][1] == os.path.join("/tmp", "bg.aac")
+        assert captured["kwargs"]["base_lufs"] == -22.0
+        assert captured["kwargs"]["bg_lufs"] == -24.0
+        assert captured["kwargs"]["duration"] == 3600.0
 
+    def test_fused_one_without_mix_uses_adjust_command_and_trimmed_progress(self, monkeypatch):
+        worker = FFmpegWorker(TaskType.COMBAT_AUDIO, {}, encoder_registry=None)
+        build_calls = []
+        run_calls = []
+
+        monkeypatch.setattr("src.worker.ffmpeg_worker.combat_audio.probe_duration", lambda path: 1440.0)
+
+        def fake_build(*args, **kwargs):
+            build_calls.append(kwargs)
+            return ["ffmpeg", "adjust"]
+
+        monkeypatch.setattr("src.worker.ffmpeg_worker.combat_audio.build_fused_adjust_command", fake_build)
+
+        def fake_run(self, cmd, *, progress_total=None, progress_desc="处理中", progress_callback=None, track_main_process=True, detail_out=None):
+            run_calls.append(progress_total)
+            return True
+
+        monkeypatch.setattr(FFmpegWorker, "_run_ffmpeg_process", fake_run)
+
+        ctx = {
+            "base_audio": None,
+            "base_duration": 3600.0,
+            "base_lufs": None,
+            "mix": False,
+            "volume": 0.6,
+            "loop_short_audio": False,
+            "output_paths": ["/tmp/out/01_bg_aligned.aac"],
+            "voice": False,
+            "voice_path": None,
+            "voice_lufs": None,
+            "voice_tail_path": None,
+        }
+        output = worker._fused_one(
+            config=type("Cfg", (), {"audio_dir": "/tmp"})(),
+            job={"bgm": "bg.aac", "segment": None, "display": "bg.aac", "stem": "bg.aac"},
+            idx=0,
+            ctx=ctx,
+            out_dir="/tmp/out",
+        )
+
+        assert output == "/tmp/out/01_bg_aligned.aac"
+        assert build_calls[0]["duration"] == 3600.0
+        assert build_calls[0]["loop_short_audio"] is False
+        assert run_calls == [1440.0]
+
+    def test_fused_one_raises_with_stderr_tail_and_removes_partial_output(self, monkeypatch, tmp_path):
+        worker = FFmpegWorker(TaskType.COMBAT_AUDIO, {}, encoder_registry=None)
+        out_file = tmp_path / "01_bg_aligned.aac"
+        out_file.write_bytes(b"partial")
+
+        monkeypatch.setattr("src.worker.ffmpeg_worker.combat_audio.probe_duration", lambda path: 10.0)
+        monkeypatch.setattr(
+            "src.worker.ffmpeg_worker.combat_audio.build_fused_adjust_command",
+            lambda *args, **kwargs: ["ffmpeg", "adjust"],
+        )
+
+        def fake_run(self, cmd, *, progress_total=None, progress_desc="处理中", progress_callback=None, track_main_process=True, detail_out=None):
+            if detail_out is not None:
+                detail_out.append("Error opening output file 01_bg_aligned.aac")
+            return False
+
+        monkeypatch.setattr(FFmpegWorker, "_run_ffmpeg_process", fake_run)
+
+        ctx = {
+            "base_audio": None,
+            "base_duration": 60.0,
+            "base_lufs": None,
+            "mix": False,
+            "volume": 0.6,
+            "loop_short_audio": True,
+            "output_paths": [str(out_file)],
+            "voice": False,
+            "voice_path": None,
+            "voice_lufs": None,
+            "voice_tail_path": None,
+        }
+        with pytest.raises(RuntimeError) as excinfo:
+            worker._fused_one(
+                config=type("Cfg", (), {"audio_dir": str(tmp_path)})(),
+                job={"bgm": "bg.aac", "segment": None, "display": "bg.aac", "stem": "bg.aac"},
+                idx=0,
+                ctx=ctx,
+                out_dir=str(tmp_path),
+            )
+
+        message = str(excinfo.value)
+        assert "调整时长失败: bg.aac" in message
+        assert "Error opening output file 01_bg_aligned.aac" in message
+        assert not out_file.exists()
     def test_combat_audio_pipeline_errors_when_non_boxed_output_is_empty(self, monkeypatch):
         worker = FFmpegWorker(TaskType.COMBAT_AUDIO, {}, encoder_registry=None)
         errors = []
@@ -697,97 +814,98 @@ class TestWorkerProgress:
         assert errors == ["未生成任何输出音频"]
         assert finished == []
 
-    def test_combat_audio_pipeline_uses_audio_filenames_for_non_boxed_exports(self, monkeypatch):
+    def test_combat_audio_pipeline_writes_non_boxed_outputs_to_planned_paths(self, monkeypatch, tmp_path):
         worker = FFmpegWorker(TaskType.COMBAT_AUDIO, {}, encoder_registry=None)
         resolve_calls = []
-        export_calls = []
+        parallel_calls = []
+        errors = []
+        finished = []
+        worker.error.connect(errors.append)
+        worker.finished.connect(finished.append)
 
         audio_files = ["z_theme.aac", "a_theme.aac"]
-        final_paths = ["/tmp/final_z.m4a", "/tmp/final_a.m4a"]
-        output_paths = ["/tmp/out/01_z_theme_aligned.aac", "/tmp/out/02_a_theme_aligned.aac"]
-
-        monkeypatch.setattr("src.worker.ffmpeg_worker.combat_audio.probe_audio_streams", lambda path: [])
-        monkeypatch.setattr("src.worker.ffmpeg_worker.combat_audio.probe_duration", lambda path: 20.0)
-        monkeypatch.setattr(
-            FFmpegWorker,
-            "_parallel_phase",
-            lambda self, *args, **kwargs: list(final_paths),
-        )
-
-        def fake_resolve_output_path(config, audio_count, **kwargs):
-            resolve_calls.append((audio_count, kwargs))
-            return list(output_paths)
-
-        def fake_build_export(input_path, output_path):
-            export_calls.append((input_path, output_path))
-            return ["ffmpeg", input_path, output_path]
-
-        monkeypatch.setattr("src.worker.ffmpeg_worker.combat_audio.resolve_output_path", fake_resolve_output_path)
-        monkeypatch.setattr("src.worker.ffmpeg_worker.combat_audio.build_export_aac_command", fake_build_export)
-        monkeypatch.setattr(FFmpegWorker, "_exec_ffmpeg", lambda *args, **kwargs: True)
-
-        config = CombatAudioConfig(
-            input_path="/tmp/in.mkv",
-            audio_dir="/tmp/audio",
-            output_dir="/tmp/out",
-            mix_enabled=False,
-            boxed=False,
-            audio_stream_index=0,
-        )
-
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            worker._combat_audio_pipeline(config, False, audio_files, len(audio_files), tmp_dir)
-
-        assert resolve_calls == [(2, {"audio_filenames": audio_files})]
-        assert export_calls == list(zip(final_paths, output_paths))
-
-    def test_combat_audio_pipeline_keeps_original_audio_filenames_when_some_outputs_fail(self, monkeypatch):
-        worker = FFmpegWorker(TaskType.COMBAT_AUDIO, {}, encoder_registry=None)
-        resolve_calls = []
-        export_calls = []
-
-        audio_files = ["z_theme.aac", "a_theme.aac", "m_theme.aac"]
-        output_paths = ["/tmp/out/01_z_theme_aligned.aac", "/tmp/out/02_m_theme_aligned.aac"]
-
-        monkeypatch.setattr("src.worker.ffmpeg_worker.combat_audio.probe_audio_streams", lambda path: [])
-        monkeypatch.setattr("src.worker.ffmpeg_worker.combat_audio.probe_duration", lambda path: 20.0)
-        monkeypatch.setattr(
-            FFmpegWorker,
-            "_parallel_phase",
-            lambda self, *args, **kwargs: ["/tmp/final_z.m4a", None, "/tmp/final_m.m4a"],
-        )
-
-        def fake_resolve_output_path(config, audio_count, **kwargs):
-            resolve_calls.append((audio_count, kwargs))
-            return list(output_paths)
-
-        def fake_build_export(input_path, output_path):
-            export_calls.append((input_path, output_path))
-            return ["ffmpeg", input_path, output_path]
-
-        monkeypatch.setattr("src.worker.ffmpeg_worker.combat_audio.resolve_output_path", fake_resolve_output_path)
-        monkeypatch.setattr("src.worker.ffmpeg_worker.combat_audio.build_export_aac_command", fake_build_export)
-        monkeypatch.setattr(FFmpegWorker, "_exec_ffmpeg", lambda *args, **kwargs: True)
-
-        config = CombatAudioConfig(
-            input_path="/tmp/in.mkv",
-            audio_dir="/tmp/audio",
-            output_dir="/tmp/out",
-            mix_enabled=False,
-            boxed=False,
-            audio_stream_index=0,
-        )
-
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            worker._combat_audio_pipeline(config, False, audio_files, len(audio_files), tmp_dir)
-
-        assert resolve_calls == [(2, {"audio_filenames": ["z_theme.aac", "m_theme.aac"]})]
-        assert export_calls == [
-            ("/tmp/final_z.m4a", "/tmp/out/01_z_theme_aligned.aac"),
-            ("/tmp/final_m.m4a", "/tmp/out/02_m_theme_aligned.aac"),
+        out_dir = tmp_path / "out"
+        output_paths = [
+            str(out_dir / "01_z_theme_aligned.aac"),
+            str(out_dir / "02_a_theme_aligned.aac"),
         ]
 
-    def test_combat_audio_pipeline_includes_parallel_failure_details_when_all_outputs_fail(self, monkeypatch):
+        monkeypatch.setattr("src.worker.ffmpeg_worker.combat_audio.probe_audio_streams", lambda path: [])
+        monkeypatch.setattr("src.worker.ffmpeg_worker.combat_audio.probe_duration", lambda path: 20.0)
+        monkeypatch.setattr(
+            FFmpegWorker,
+            "_parallel_phase",
+            lambda self, config, items, display_names, phase_index, phase_total, ctx, phase_out_dir, phase_name, func: (
+                parallel_calls.append((
+                    [item["bgm"] for item in items], list(display_names), phase_name, ctx["mix"],
+                    list(ctx["output_paths"]), phase_out_dir,
+                )) or list(ctx["output_paths"])
+            ),
+        )
+
+        def fake_resolve_output_path(config, audio_count, **kwargs):
+            resolve_calls.append((audio_count, kwargs))
+            return list(output_paths)
+
+        monkeypatch.setattr("src.worker.ffmpeg_worker.combat_audio.resolve_output_path", fake_resolve_output_path)
+
+        config = CombatAudioConfig(
+            input_path="/tmp/in.mkv",
+            audio_dir=str(tmp_path),
+            output_dir=str(out_dir),
+            mix_enabled=False,
+            boxed=False,
+            audio_stream_index=0,
+        )
+
+        worker._combat_audio_pipeline(config, False, audio_files, len(audio_files), str(tmp_path))
+
+        assert resolve_calls == [(2, {"audio_filenames": audio_files})]
+        assert parallel_calls == [(audio_files, audio_files, "调整时长", False, output_paths, str(out_dir))]
+        assert errors == []
+        assert finished == [str(out_dir)]
+    def test_combat_audio_pipeline_reports_partial_failures_without_dropping_successes(self, monkeypatch, tmp_path):
+        worker = FFmpegWorker(TaskType.COMBAT_AUDIO, {}, encoder_registry=None)
+        errors = []
+        finished = []
+        worker.error.connect(errors.append)
+        worker.finished.connect(finished.append)
+
+        audio_files = ["z_theme.aac", "a_theme.aac", "m_theme.aac"]
+        out_dir = tmp_path / "out"
+        output_paths = [
+            str(out_dir / "01_z_theme_aligned.aac"),
+            str(out_dir / "02_a_theme_aligned.aac"),
+            str(out_dir / "03_m_theme_aligned.aac"),
+        ]
+
+        monkeypatch.setattr("src.worker.ffmpeg_worker.combat_audio.probe_audio_streams", lambda path: [])
+        monkeypatch.setattr("src.worker.ffmpeg_worker.combat_audio.probe_duration", lambda path: 20.0)
+        monkeypatch.setattr("src.worker.ffmpeg_worker.combat_audio.resolve_output_path", lambda *args, **kwargs: list(output_paths))
+
+        def fake_parallel_phase(self, *args, **kwargs):
+            self._parallel_phase_failures = [("a_theme.aac", "调整时长失败: a_theme.aac\n\nfailed twice")]
+            return [output_paths[0], None, output_paths[2]]
+
+        monkeypatch.setattr(FFmpegWorker, "_parallel_phase", fake_parallel_phase)
+
+        config = CombatAudioConfig(
+            input_path="/tmp/in.mkv",
+            audio_dir=str(tmp_path),
+            output_dir=str(out_dir),
+            mix_enabled=False,
+            boxed=False,
+            audio_stream_index=0,
+        )
+
+        worker._combat_audio_pipeline(config, False, audio_files, len(audio_files), str(tmp_path))
+
+        assert finished == []
+        assert len(errors) == 1
+        assert "有 1 项处理失败，已输出 2/3 项" in errors[0]
+        assert "a_theme.aac: 调整时长失败: a_theme.aac" in errors[0]
+        assert "failed twice" in errors[0]
+    def test_combat_audio_pipeline_includes_parallel_failure_details_when_all_outputs_fail(self, monkeypatch, tmp_path):
         worker = FFmpegWorker(TaskType.COMBAT_AUDIO, {}, encoder_registry=None)
         errors = []
         worker.error.connect(errors.append)
@@ -795,25 +913,22 @@ class TestWorkerProgress:
         monkeypatch.setattr("src.worker.ffmpeg_worker.combat_audio.probe_audio_streams", lambda path: [object()])
         monkeypatch.setattr("src.worker.ffmpeg_worker.combat_audio.probe_duration", lambda path: 20.0)
         monkeypatch.setattr("src.worker.ffmpeg_worker.combat_audio.build_extract_command", lambda *args, **kwargs: ["ffmpeg"])
-        monkeypatch.setattr("src.worker.ffmpeg_worker.combat_audio.resolve_output_path", lambda *args, **kwargs: [])
-        monkeypatch.setattr(FFmpegWorker, "_exec_ffmpeg", lambda *args, **kwargs: True)
+        monkeypatch.setattr("src.worker.ffmpeg_worker.combat_audio.measure_integrated_loudness", lambda path: -20.0)
+        monkeypatch.setattr(FFmpegWorker, "_exec_ffmpeg", lambda self, *args, **kwargs: True)
 
-        def fake_parallel_phase(self, config, items, *args, **kwargs):
-            if len(items) == 2 and isinstance(items[0], tuple):
-                self._parallel_phase_failures = [
-                    ("bg1.aac", "mix failed: bg1.aac"),
-                    ("bg2.aac", "mix failed: bg2.aac"),
-                ]
-                return [None, None]
-            self._parallel_phase_failures = []
-            return ["/tmp/adjusted_00.m4a", "/tmp/adjusted_01.m4a"]
+        def fake_parallel_phase(self, *args, **kwargs):
+            self._parallel_phase_failures = [
+                ("bg1.aac", "mix failed: bg1.aac"),
+                ("bg2.aac", "mix failed: bg2.aac"),
+            ]
+            return [None, None]
 
         monkeypatch.setattr(FFmpegWorker, "_parallel_phase", fake_parallel_phase)
 
         config = CombatAudioConfig(
             input_path="/tmp/in.mkv",
-            audio_dir="/tmp/audio",
-            output_dir="/tmp",
+            audio_dir=str(tmp_path),
+            output_dir=str(tmp_path / "out"),
             mix_enabled=True,
             boxed=False,
             audio_stream_index=0,
@@ -826,3 +941,112 @@ class TestWorkerProgress:
         assert "未生成任何输出音频" in errors[0]
         assert "bg1.aac: mix failed: bg1.aac" in errors[0]
         assert "bg2.aac: mix failed: bg2.aac" in errors[0]
+
+    def test_parallel_phase_retries_failed_items_once(self):
+        worker = FFmpegWorker(TaskType.COMBAT_AUDIO, {}, encoder_registry=None)
+        attempts = {"a": 0, "b": 0}
+
+        def fake_func(config, item, idx, extra, out_dir, progress_cb=None):
+            attempts[item] += 1
+            if item == "b" and attempts[item] == 1:
+                raise RuntimeError("transient failure")
+            return f"/tmp/{item}.aac"
+
+        result = worker._parallel_phase(
+            config=type("Cfg", (), {"thread_count": 2})(),
+            items=["a", "b"],
+            display_names=["a", "b"],
+            phase_index=2,
+            phase_total=3,
+            extra_arg=None,
+            out_dir=tempfile.gettempdir(),
+            phase_name="混音导出",
+            func=fake_func,
+        )
+
+        assert result == ["/tmp/a.aac", "/tmp/b.aac"]
+        assert worker._parallel_phase_failures == []
+        assert attempts == {"a": 1, "b": 2}
+
+    def test_parallel_phase_reports_items_that_fail_twice(self):
+        worker = FFmpegWorker(TaskType.COMBAT_AUDIO, {}, encoder_registry=None)
+        attempts = {"a": 0, "b": 0}
+
+        def fake_func(config, item, idx, extra, out_dir, progress_cb=None):
+            attempts[item] += 1
+            if item == "b":
+                raise RuntimeError(f"still broken #{attempts[item]}")
+            return f"/tmp/{item}.aac"
+
+        result = worker._parallel_phase(
+            config=type("Cfg", (), {"thread_count": 2})(),
+            items=["a", "b"],
+            display_names=["a", "b"],
+            phase_index=2,
+            phase_total=3,
+            extra_arg=None,
+            out_dir=tempfile.gettempdir(),
+            phase_name="混音导出",
+            func=fake_func,
+        )
+
+        assert result == ["/tmp/a.aac", None]
+        assert attempts == {"a": 1, "b": 2}
+        assert worker._parallel_phase_failures == [("b", "still broken #2")]
+
+    def test_parallel_phase_stops_without_retry_when_cancelled(self):
+        worker = FFmpegWorker(TaskType.COMBAT_AUDIO, {}, encoder_registry=None)
+        attempts = {"a": 0}
+        errors = []
+        worker.error.connect(errors.append)
+
+        def fake_func(config, item, idx, extra, out_dir, progress_cb=None):
+            attempts[item] += 1
+            worker._cancel_event.set()
+            raise RuntimeError("killed")
+
+        result = worker._parallel_phase(
+            config=type("Cfg", (), {"thread_count": 1})(),
+            items=["a"],
+            display_names=["a"],
+            phase_index=1,
+            phase_total=1,
+            extra_arg=None,
+            out_dir=tempfile.gettempdir(),
+            phase_name="混音导出",
+            func=fake_func,
+        )
+
+        assert result is None
+        assert attempts == {"a": 1}
+        assert errors == ["已取消"]
+
+    def test_cancel_terminates_parallel_active_processes(self):
+        worker = FFmpegWorker(TaskType.PIC_SEQ, {}, encoder_registry=None)
+        main_fake = _FakeProcess(raise_timeout=False)
+        parallel_fake = _FakeProcess(raise_timeout=False)
+        worker._process = main_fake
+        worker._active_processes.add(parallel_fake)
+
+        worker.cancel()
+
+        assert main_fake.terminated == 1
+        assert parallel_fake.terminated == 1
+
+    def test_exec_ffmpeg_uses_devnull_stdout_and_hides_console_window(self, monkeypatch):
+        from src.worker.ffmpeg_worker import CREATE_NO_WINDOW
+
+        calls = {}
+
+        def fake_popen(cmd, stdout=None, stderr=None, **kwargs):
+            calls["stdout"] = stdout
+            calls["kwargs"] = kwargs
+            return _FakeProcess(raise_timeout=False)
+
+        monkeypatch.setattr("src.worker.ffmpeg_worker.subprocess.Popen", fake_popen)
+
+        worker = FFmpegWorker(TaskType.COMBAT_AUDIO, {}, encoder_registry=None)
+        assert worker._exec_ffmpeg(["ffmpeg", "-y", "-i", "in.mp4", "out.aac"]) is True
+        assert calls["stdout"] is subprocess.DEVNULL
+        assert calls["kwargs"]["creationflags"] == CREATE_NO_WINDOW
+

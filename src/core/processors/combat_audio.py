@@ -1,5 +1,7 @@
 import json
+import math
 import os
+import re
 import subprocess
 import time
 from dataclasses import dataclass
@@ -9,6 +11,24 @@ from src.core.config import CombatAudioConfig
 PURE_AUDIO_EXTENSIONS = {".aac", ".m4a", ".mp3", ".wav", ".flac"}
 SUBTITLE_EXTENSIONS = {".srt", ".ass"}
 PREVIEW_DURATION_SECONDS = 10.0
+
+# 静态响度归一目标（与原 loudnorm=I=-14:TP=-1.0:LRA=15 的目标一致）
+LOUDNESS_TARGET_LUFS = -14.0
+# 单路静态增益上限，避免极安静/静音素材被放大到失真
+MAX_STATIC_GAIN_DB = 30.0
+# 无法测得响度（静音/探测失败）时按此视为静音
+SILENCE_LUFS = -70.0
+LIMITER_FILTER = "alimiter=limit=-1dB:level=disabled"
+
+
+# 三轨混音（原音 + 背景音乐 + 语音）的响度目标（混音前静态归一，最终整体拉回 LOUDNESS_TARGET_LUFS）
+VOICE_LEVEL_LUFS = -15.0          # 语音：最响的一路，保证能听清
+VOICE_BGM_LEVEL_LUFS = -25.0      # 语音存在时背景音乐压到语音下 10 dB
+VOICE_MIN_REMAINDER_RATIO = 0.6   # 语音剩余段 >= 目标时长 60% 才循环补齐，否则丢弃
+# PyInstaller console=False 下避免每个子进程分配/闪烁控制台窗口
+CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+
+_INTEGRATED_LUFS_RE = re.compile(r"Integrated loudness:\s*\n\s*I:\s*(-?[\d.]+)\s*LUFS")
 
 
 @dataclass
@@ -26,6 +46,25 @@ class AudioStreamInfo:
 class AudioFileInfo:
     filename: str
     path: str
+    duration: float
+
+
+@dataclass
+class MixTrack:
+    """build_fused_multi_mix_command 的一路输入。"""
+    path: str
+    label: str
+    target_lufs: float
+    measured_lufs: float | None = None
+    stream_loop: bool = False
+    start_seconds: float = 0.0
+
+
+@dataclass
+class VoiceSegment:
+    """语音音频切出的一段：loop=True 表示从该段起点循环铺满目标时长。"""
+    start_seconds: float
+    loop: bool
     duration: float
 
 
@@ -70,6 +109,7 @@ def probe_duration(file_path: str) -> float:
             capture_output=True,
             text=True,
             check=True,
+            creationflags=CREATE_NO_WINDOW,
         )
         data = json.loads(result.stdout)
 
@@ -115,6 +155,7 @@ def probe_audio_streams(file_path: str) -> list[AudioStreamInfo]:
             capture_output=True,
             text=True,
             check=True,
+            creationflags=CREATE_NO_WINDOW,
         )
         data = json.loads(result.stdout)
         streams = []
@@ -150,6 +191,7 @@ def probe_video_stream_count(file_path: str) -> int:
             capture_output=True,
             text=True,
             check=True,
+            creationflags=CREATE_NO_WINDOW,
         )
         data = json.loads(result.stdout)
         return len(data.get("streams", []))
@@ -170,6 +212,7 @@ def run_ffmpeg_command(cmd: list[str], *, timeout: int, default_message: str) ->
             capture_output=True,
             text=True,
             timeout=timeout,
+            creationflags=CREATE_NO_WINDOW,
         )
     except Exception as exc:
         return f"{default_message}\n\n{exc}"
@@ -427,6 +470,236 @@ def build_preview_command(
     return cmd
 
 
+def plan_voice_segments(
+    voice_duration: float,
+    target_duration: float,
+    *,
+    min_remainder_ratio: float = VOICE_MIN_REMAINDER_RATIO,
+) -> list[VoiceSegment]:
+    """按目标时长把语音切成若干段：
+
+    - 语音 <= 目标：整段循环铺满 → 1 段（loop=True）
+    - 语音 > 目标：每 target 秒一段完整段；剩余 rem < min_remainder_ratio*target 丢弃，
+      rem >= 该阈值则把这段循环铺满作为最后一段
+    """
+    if voice_duration <= 0 or target_duration <= 0:
+        return []
+    if voice_duration <= target_duration:
+        return [VoiceSegment(0.0, True, target_duration)]
+
+    segments: list[VoiceSegment] = []
+    full_chunks = int(voice_duration // target_duration)
+    for index in range(full_chunks):
+        segments.append(VoiceSegment(index * target_duration, False, target_duration))
+    remainder = voice_duration - full_chunks * target_duration
+    if remainder > 1e-3 and remainder >= min_remainder_ratio * target_duration - 1e-6:
+        segments.append(VoiceSegment(full_chunks * target_duration, True, target_duration))
+    return segments
+
+
+def build_slice_command(input_path: str, start_seconds: float, output_path: str) -> list[str]:
+    """从 start_seconds 起把音频截到文件尾（用于语音尾段循环前的实体切片）。"""
+    return [
+        "ffmpeg", "-y", "-hide_banner", "-nostats",
+        "-ss", f"{start_seconds:.3f}",
+        "-i", input_path,
+        "-vn",
+        "-c:a", "aac", "-b:a", "192k",
+        "-f", "ipod", output_path,
+    ]
+
+
+def build_fused_multi_mix_command(
+    tracks: list[MixTrack],
+    output_path: str,
+    *,
+    duration: float,
+    target_lufs: float = LOUDNESS_TARGET_LUFS,
+) -> list[str]:
+    """多轨（原音/背景音乐/语音）静态响度归一 + 混合 + 输出 m4a，单条 ffmpeg。
+
+    约定：tracks[0] 作为 amix 的 duration=first 基准（需覆盖目标时长）；每条轨按
+    measured_lufs → target_lufs 做静态增益，再按各路功率和一次性补增益到 target_lufs，
+    最后 alimiter 限幅到 -1 dBTP。
+    """
+    if duration <= 0:
+        raise ValueError("duration must be > 0")
+    if not tracks:
+        raise ValueError("tracks must not be empty")
+
+    cmd = ["ffmpeg", "-y", "-hide_banner", "-nostats"]
+    for track in tracks:
+        if track.stream_loop:
+            cmd += ["-stream_loop", "-1"]
+        if track.start_seconds and track.start_seconds > 0:
+            cmd += ["-ss", f"{track.start_seconds:.3f}"]
+        cmd += ["-i", track.path]
+
+    chains: list[str] = []
+    labels: list[str] = []
+    power = 0.0
+    for index, track in enumerate(tracks):
+        gain = static_gain_db(track.measured_lufs, track.target_lufs)
+        level = (track.measured_lufs if track.measured_lufs is not None else SILENCE_LUFS) + gain
+        power += 10 ** (level / 10.0)
+        label = f"t{index}"
+        labels.append(f"[{label}]")
+        chains.append(f"[{index}:a]asetpts=PTS-STARTPTS,volume={gain:.2f}dB[{label}]")
+
+    mixed_level = 10 * math.log10(max(power, 1e-12))
+    final_gain = target_lufs - mixed_level
+    graph = (
+        ";".join(chains)
+        + ";"
+        + f"{''.join(labels)}amix=inputs={len(tracks)}:duration=first:dropout_transition=1:normalize=0"
+        + f",volume={final_gain:.2f}dB,{LIMITER_FILTER}[a]"
+    )
+    cmd += [
+        "-filter_complex", graph,
+        "-map", "[a]",
+        "-t", f"{duration}",
+        "-c:a", "aac",
+        "-b:a", "192k",
+        "-f", "ipod",
+        output_path,
+    ]
+    return cmd
+
+
+def measure_integrated_loudness(file_path: str) -> float | None:
+    """用 ebur128 测 EBU R128 集成响度（LUFS）。失败/静音返回 None。"""
+    try:
+        result = subprocess.run(
+            [
+                "ffmpeg",
+                "-hide_banner",
+                "-nostats",
+                "-i", file_path,
+                "-vn",
+                "-sn",
+                "-dn",
+                "-af", "ebur128=framelog=quiet",
+                "-f", "null",
+                "-",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=CREATE_NO_WINDOW,
+        )
+    except Exception:
+        return None
+
+    matches = _INTEGRATED_LUFS_RE.findall(result.stderr or "")
+    if not matches:
+        return None
+    try:
+        value = float(matches[-1])
+    except (TypeError, ValueError):
+        return None
+    return value if value > SILENCE_LUFS else None
+
+
+def static_gain_db(lufs: float | None, target: float = LOUDNESS_TARGET_LUFS) -> float:
+    """把测得响度拉到目标的静态增益（dB）；None 视为静音。"""
+    source = SILENCE_LUFS if lufs is None else lufs
+    return max(-MAX_STATIC_GAIN_DB, min(MAX_STATIC_GAIN_DB, target - source))
+
+
+def _mix_final_gain_db(volume: float, main_level: float, bg_level: float) -> float:
+    """两路各自拉到目标后按权重混合（normalize=0，再 volume=2）的响度近似与补增益。
+
+    不相关信号近似：L = 10*log10(w1^2*P1 + w2^2*P2) + 20*log10(2)，再加补增益回目标。
+    """
+    main_weight = max(float(volume), 0.0)
+    power = (main_weight ** 2) * (10 ** (main_level / 10.0)) + (10 ** (bg_level / 10.0))
+    mixed_level = 10 * math.log10(max(power, 1e-12)) + 20 * math.log10(2.0)
+    return LOUDNESS_TARGET_LUFS - mixed_level
+
+
+def _should_loop(bg_duration: float | None, duration: float, loop_short_audio: bool) -> bool:
+    return bg_duration is not None and bg_duration < duration and loop_short_audio
+
+
+def build_fused_adjust_command(
+    bg_audio: str,
+    output_path: str,
+    *,
+    duration: float,
+    bg_duration: float | None = None,
+    loop_short_audio: bool = True,
+) -> list[str]:
+    """融合「调整时长 + 输出 m4a(AAC)」为单条 ffmpeg（不混原音）。"""
+    if duration <= 0:
+        raise ValueError("duration must be > 0")
+    loop = _should_loop(bg_duration, duration, loop_short_audio)
+    output_duration = duration if (bg_duration is None or bg_duration >= duration or loop_short_audio) else bg_duration
+    cmd = ["ffmpeg", "-y", "-hide_banner", "-nostats"]
+    if loop:
+        cmd += ["-stream_loop", "-1"]
+    cmd += [
+        "-i", bg_audio,
+        "-vn",
+        "-t", f"{output_duration}",
+        "-c:a", "aac",
+        "-b:a", "192k",
+        "-f", "ipod",
+        output_path,
+    ]
+    return cmd
+
+
+def build_fused_mix_command(
+    base_audio: str,
+    bg_audio: str,
+    output_path: str,
+    *,
+    duration: float,
+    volume: float,
+    base_lufs: float | None,
+    bg_lufs: float | None,
+    bg_duration: float | None = None,
+    loop_short_audio: bool = True,
+) -> list[str]:
+    """融合「循环对齐 + 静态响度混音 + 输出 m4a(AAC)」为单条 ffmpeg。
+
+    用 ebur128 预测量值做静态增益替代动态 loudnorm（原流程每首 3 遍、慢约 3~4 倍）。
+    输入顺序固定：0 = bgm（可 -stream_loop -1），1 = 原音。
+    """
+    if duration <= 0:
+        raise ValueError("duration must be > 0")
+    loop = _should_loop(bg_duration, duration, loop_short_audio)
+    main_gain = static_gain_db(base_lufs)
+    bg_gain = static_gain_db(bg_lufs)
+    main_level = (base_lufs if base_lufs is not None else SILENCE_LUFS) + main_gain
+    bg_level = (bg_lufs if bg_lufs is not None else SILENCE_LUFS) + bg_gain
+    final_gain = _mix_final_gain_db(volume, main_level, bg_level)
+
+    filter_complex = (
+        f"[1:a]asetpts=PTS-STARTPTS,volume={main_gain:.2f}dB[m];"
+        f"[0:a]asetpts=PTS-STARTPTS,volume={bg_gain:.2f}dB[b];"
+        f"[m][b]amix=inputs=2:duration=first:dropout_transition=1:weights={volume} 1:normalize=0,"
+        f"volume=2,volume={final_gain:.2f}dB,{LIMITER_FILTER}[a]"
+    )
+
+    cmd = ["ffmpeg", "-y", "-hide_banner", "-nostats"]
+    if loop:
+        cmd += ["-stream_loop", "-1"]
+    cmd += [
+        "-i", bg_audio,
+        "-i", base_audio,
+        "-filter_complex", filter_complex,
+        "-map", "[a]",
+        "-t", f"{duration}",
+        "-c:a", "aac",
+        "-b:a", "192k",
+        "-f", "ipod",
+        output_path,
+    ]
+    return cmd
+
+
 def validate(config: CombatAudioConfig) -> tuple[bool, str | None]:
     """Validate config before processing. Returns (ok, error_message)."""
     if not os.path.exists(config.input_path):
@@ -444,7 +717,11 @@ def validate(config: CombatAudioConfig) -> tuple[bool, str | None]:
     if not ok:
         return ok, err
 
-    return validate_subtitle_file(config, is_audio=is_audio)
+    ok, err = validate_subtitle_file(config, is_audio=is_audio)
+    if not ok:
+        return ok, err
+
+    return validate_voice_file(config, is_audio=is_audio)
 
 
 def validate_secondary_videos(config: CombatAudioConfig, *, is_audio: bool) -> tuple[bool, str | None]:
@@ -478,6 +755,19 @@ def validate_subtitle_file(config: CombatAudioConfig, *, is_audio: bool) -> tupl
     if ext not in SUBTITLE_EXTENSIONS:
         return False, f"字幕文件格式不支持: {subtitle_path}"
 
+    return True, None
+
+
+def validate_voice_file(config: CombatAudioConfig, *, is_audio: bool) -> tuple[bool, str | None]:
+    """校验可选的第三轨语音音频。"""
+    if not config.voice_path:
+        return True, None
+    if config.boxed and not is_audio:
+        return False, "封装为 MKV 时暂不支持语音混音，请取消封装或清除语音音频"
+    if not os.path.isfile(config.voice_path):
+        return False, f"语音音频不存在: {config.voice_path}"
+    if not is_pure_audio(config.voice_path):
+        return False, f"语音音频格式不支持: {config.voice_path}"
     return True, None
 
 
@@ -537,9 +827,9 @@ def resolve_output_path(
     paths = []
     for i in range(audio_count):
         if audio_filenames is not None and i < len(audio_filenames):
-            filename = f"{i + 1:02d}_{sanitize_output_stem(audio_filenames[i])}_{suffix}.aac"
+            filename = f"{i + 1:02d}_{sanitize_output_stem(audio_filenames[i])}_{suffix}.m4a"
         else:
-            filename = f"{input_stem}_{suffix}_{i:02d}.aac"
+            filename = f"{input_stem}_{suffix}_{i:02d}.m4a"
         paths.append(os.path.join(output_dir, filename))
 
     return paths
