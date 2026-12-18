@@ -199,6 +199,36 @@ class TestDetectScanSequence:
             info, _ = detect_scan_sequence(d)
             assert info.format == "shot_2024_%04d.png"
 
+    def test_timestamp_prefix_with_trailing_counter(self):
+        with tempfile.TemporaryDirectory() as d:
+            for i in range(3):
+                Image.new("RGB", (8, 8)).save(os.path.join(d, f"20261218-204613_{i:06d}.png"))
+            info, reason = detect_scan_sequence(d)
+            assert reason is None
+            assert info.format == "20261218-204613_%06d.png"
+            assert info.count == 3
+            assert info.ignored == 0
+            assert info.start_number == 0
+            assert info.missing_count == 0
+
+    def test_dashed_date_prefix_picks_trailing_counter(self):
+        with tempfile.TemporaryDirectory() as d:
+            for i in range(1, 4):
+                Image.new("RGB", (8, 8)).save(os.path.join(d, f"2026-12-18_{i:04d}.png"))
+            info, reason = detect_scan_sequence(d)
+            assert reason is None
+            assert info.format == "2026-12-18_%04d.png"
+            assert info.count == 3
+            assert info.ignored == 0
+
+    def test_version_digit_after_counter_is_not_taken_as_frame_number(self):
+        with tempfile.TemporaryDirectory() as d:
+            for i in (1, 2):
+                Image.new("RGB", (8, 8)).save(os.path.join(d, f"comp_{i:04d}_v2.png"))
+            info, _ = detect_scan_sequence(d)
+            assert info.format == "comp_%04d_v2.png"
+            assert info.count == 2
+
     def test_stray_images_are_ignored_and_counted(self):
         with tempfile.TemporaryDirectory() as d:
             for i in range(1, 4):

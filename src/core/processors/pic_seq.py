@@ -76,18 +76,41 @@ def detect_scan_sequence(input_dir: str) -> tuple[ScanFormatInfo | None, str | N
     if not image_entries:
         return None, "文件夹中没有图片文件（支持 png/jpg/jpeg/exr/tga/tif/tiff）"
 
-    groups: dict[tuple[str, str, str, int], list[tuple[str, int, str]]] = {}
+    # 每个文件的每一段连续数字都作为候选帧号：只有当该段两侧的文字在多个文件里保持一致时，
+    # 才会组成同一个（按前缀/后缀/位数分组的）候选组。这样 `20261218-204613_000000`
+    # 这类前缀自带日期/时间的命名也能选中真正变化的那段（_000000），而不是最长的日期段。
+    parsed: list[tuple[str, str, str, list[re.Match[str]]]] = []
     for name in image_entries:
         stem, ext = os.path.splitext(name)
-        parts = _parse_sequence_stem(stem)
-        if parts is None:
-            continue
-        prefix, digits, suffix, width = parts
-        key = (prefix, suffix, ext.lower(), width)
-        groups.setdefault(key, []).append((name, int(digits), ext))
-
-    if not groups:
+        runs = list(_DIGITS_RE.finditer(stem))
+        if runs:
+            parsed.append((name, stem, ext, runs))
+    if not parsed:
         return None, "文件名里没有数字序号，无法组成图片序列"
+
+    pooled: dict[tuple[str, str, str, int], list[tuple[str, int, str]]] = {}
+    for name, stem, ext, runs in parsed:
+        for match in runs:
+            prefix = stem[:match.start()]
+            digits = match.group(0)
+            suffix = stem[match.end():]
+            key = (prefix, suffix, ext.lower(), len(digits))
+            pooled.setdefault(key, []).append((name, int(digits), ext))
+
+    top_count = max(len(v) for v in pooled.values())
+    if top_count > 1:
+        groups = pooled
+    else:
+        # 只有单张图（或所有候选都只有 1 个文件）时没有「哪段在变化」可比较，
+        # 退回旧规则：最长数字段，等长取最靠后的那段。
+        groups = {}
+        for name, stem, ext, _runs in parsed:
+            parts = _parse_sequence_stem(stem)
+            if parts is None:
+                continue
+            prefix, digits, suffix, width = parts
+            key = (prefix, suffix, ext.lower(), width)
+            groups.setdefault(key, []).append((name, int(digits), ext))
 
     ordered = sorted(groups.items(), key=lambda item: len(item[1]), reverse=True)
     best_key, best_items = ordered[0]
