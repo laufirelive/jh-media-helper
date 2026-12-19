@@ -91,3 +91,24 @@ def test_detect_without_folder_resets_state(panel):
     panel._detect("")
     assert panel._detected_scan_format is None
     assert panel._info_label.text() == "未选择文件夹"
+
+
+def test_alpha_fix_controls_default_off_and_build_config(panel, tmp_path):
+    for i in (1, 2):
+        Image.new("RGBA", (64, 36)).save(tmp_path / f"shot_{i:04d}.png")
+    panel._input_selector.set_path(str(tmp_path))
+    panel._detect(str(tmp_path))
+    assert panel._alpha_fix_checkbox.isChecked() is False
+    assert panel._alpha_threshold_spin.value() == pytest.approx(0.45)
+    assert panel._alpha_softness_spin.value() == pytest.approx(0.30)
+
+    cfg = panel.build_config()
+    assert cfg.alpha_fix is False
+
+    panel._alpha_fix_checkbox.setChecked(True)
+    panel._alpha_threshold_spin.setValue(0.5)
+    panel._alpha_softness_spin.setValue(0.25)
+    cfg = panel.build_config()
+    assert cfg.alpha_fix is True
+    assert cfg.alpha_threshold == pytest.approx(0.5)
+    assert cfg.alpha_softness == pytest.approx(0.25)

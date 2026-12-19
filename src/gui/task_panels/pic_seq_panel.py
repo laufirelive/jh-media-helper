@@ -1,7 +1,9 @@
 import os
 
 from PyQt6.QtWidgets import (
+    QCheckBox,
     QComboBox,
+    QDoubleSpinBox,
     QGroupBox,
     QHBoxLayout,
     QLabel,
@@ -139,6 +141,33 @@ class PicSeqPanel(BaseTaskPanel):
         self._bg_widget.setLayout(self._bg_row)
         self._bg_widget.setVisible(False)
         out_layout.addWidget(self._bg_widget)
+
+        # Alpha 归一化：把偏淡的半透明主体拉回不透明（只改 alpha，RGB 不动）
+        self._alpha_fix_checkbox = QCheckBox("Alpha 归一化（半透明主体→不透明）")
+        self._alpha_fix_checkbox.setToolTip(
+            "针对 VRRender 这类输出：人物 alpha 只有 0.8 左右的偏淡问题。\n"
+            "a' = clamp((a/255 - 阈值) / 过渡)，只改 alpha 通道，颜色不变。"
+        )
+        out_layout.addWidget(self._alpha_fix_checkbox)
+
+        alpha_row = QHBoxLayout()
+        alpha_row.addWidget(QLabel("阈值"))
+        self._alpha_threshold_spin = QDoubleSpinBox()
+        self._alpha_threshold_spin.setRange(0.0, 0.95)
+        self._alpha_threshold_spin.setSingleStep(0.05)
+        self._alpha_threshold_spin.setDecimals(2)
+        self._alpha_threshold_spin.setValue(0.45)
+        self._alpha_threshold_spin.setToolTip("低于该 alpha 视为完全透明（默认 0.45）")
+        alpha_row.addWidget(self._alpha_threshold_spin, 1)
+        alpha_row.addWidget(QLabel("过渡"))
+        self._alpha_softness_spin = QDoubleSpinBox()
+        self._alpha_softness_spin.setRange(0.05, 1.0)
+        self._alpha_softness_spin.setSingleStep(0.05)
+        self._alpha_softness_spin.setDecimals(2)
+        self._alpha_softness_spin.setValue(0.30)
+        self._alpha_softness_spin.setToolTip("过渡宽度：越小边缘越硬，越大越柔（默认 0.30）")
+        alpha_row.addWidget(self._alpha_softness_spin, 1)
+        out_layout.addLayout(alpha_row)
 
         layout.addWidget(out_group)
 
@@ -278,4 +307,7 @@ class PicSeqPanel(BaseTaskPanel):
             output_format=fmt,
             background_mode=bg if fmt != OutputFormat.MOV_PRORES else BackgroundMode.TRANSPARENT,
             hw_accel=hw_accel,
+            alpha_fix=self._alpha_fix_checkbox.isChecked(),
+            alpha_threshold=self._alpha_threshold_spin.value(),
+            alpha_softness=self._alpha_softness_spin.value(),
         )

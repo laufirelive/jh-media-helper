@@ -278,24 +278,51 @@ def _resolve_output_path(config: PicSeqConfig) -> str:
         return os.path.join(parent, filename)
 
 
+def alpha_fix_filter(threshold: float = 0.45, softness: float = 0.30) -> str:
+    """Alpha 归一化/阈值化滤镜：a' = clamp((a/255 - 阈值) / 过渡, 0, 1) * 255。
+
+    只改 alpha 通道，RGB 原样不动（直通 alpha 的 PNG 不会偏色）。用 lut 查表而不是
+    geq 逐像素表达式，4K 下也是切片多线程，几乎不增加耗时。
+    """
+    t = max(0.0, min(0.95, float(threshold)))
+    w = max(0.02, min(1.0, float(softness)))
+    return f"format=rgba,lut=a='clip((val/255-{t:.4f})/{w:.4f},0,1)*255'"
+
+
 def build_command(config: PicSeqConfig, encoder: str, has_alpha: bool) -> list[str]:
     """Build the ffmpeg command as a list of arguments."""
     input_pattern = os.path.join(config.input_dir, config.scan_format)
     output_path = _resolve_output_path(config)
     cmd = ["ffmpeg", "-y", "-r", str(config.fps), "-i", input_pattern]
+    alpha_fix = (
+        alpha_fix_filter(config.alpha_threshold, config.alpha_softness)
+        if config.alpha_fix and has_alpha
+        else None
+    )
     if config.output_format == OutputFormat.MOV_PRORES:
         cmd += ["-c:v", "prores_ks", "-profile:v", "4444", "-pix_fmt", "yuva444p"]
+        if alpha_fix:
+            cmd += ["-vf", alpha_fix]
     else:
         cmd += ["-c:v", encoder]
         if config.output_format in (OutputFormat.MP4_HEVC, OutputFormat.MP4_H264):
             cmd += ["-b:v", f"{config.bitrate_mbps}M"]
         if has_alpha and config.background_mode != BackgroundMode.TRANSPARENT:
             bg_color = BG_COLOR_MAP.get(config.background_mode, "0x00FF00")
-            vf = (
-                f"color=c={bg_color}:s={config.width}x{config.height}:r={config.fps}[bg];"
-                f"[bg][0:v]overlay=shortest=1"
-            )
+            if alpha_fix:
+                vf = (
+                    f"color=c={bg_color}:s={config.width}x{config.height}:r={config.fps}[bg];"
+                    f"[0:v]{alpha_fix}[fg];"
+                    f"[bg][fg]overlay=shortest=1"
+                )
+            else:
+                vf = (
+                    f"color=c={bg_color}:s={config.width}x{config.height}:r={config.fps}[bg];"
+                    f"[bg][0:v]overlay=shortest=1"
+                )
             cmd += ["-vf", vf]
+        elif alpha_fix:
+            cmd += ["-vf", alpha_fix]
         cmd += ["-pix_fmt", "yuv420p"]
     cmd += ["-s", f"{config.width}x{config.height}"]
     cmd.append(output_path)

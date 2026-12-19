@@ -50,6 +50,10 @@ class PicSeqConfig:
     output_format: OutputFormat = OutputFormat.MOV_PRORES
     background_mode: BackgroundMode = BackgroundMode.TRANSPARENT
     hw_accel: bool = True
+    # Alpha 归一化/阈值化：把偏淡的半透明主体拉回不透明（VRRender 这类黑/白底相减算出的 alpha）
+    alpha_fix: bool = False
+    alpha_threshold: float = 0.45
+    alpha_softness: float = 0.30
 
     def to_dict(self) -> dict:
         return {
@@ -63,6 +67,9 @@ class PicSeqConfig:
             "output_format": self.output_format.value,
             "background_mode": self.background_mode.value,
             "hw_accel": self.hw_accel,
+            "alpha_fix": self.alpha_fix,
+            "alpha_threshold": self.alpha_threshold,
+            "alpha_softness": self.alpha_softness,
         }
 
     @classmethod
@@ -78,6 +85,9 @@ class PicSeqConfig:
             output_format=OutputFormat(d.get("output_format", "mov_prores")),
             background_mode=BackgroundMode(d.get("background_mode", "transparent")),
             hw_accel=d.get("hw_accel", True),
+            alpha_fix=bool(d.get("alpha_fix", False)),
+            alpha_threshold=float(d.get("alpha_threshold", 0.45)),
+            alpha_softness=float(d.get("alpha_softness", 0.30)),
         )
 
 

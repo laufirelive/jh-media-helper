@@ -7,6 +7,7 @@ from PIL import Image
 from src.core.config import BackgroundMode, OutputFormat, PicSeqConfig
 from src.core.processors.pic_seq import (
     ImageProbeError,
+    alpha_fix_filter,
     build_command,
     detect_alpha,
     detect_resolution,
@@ -334,3 +335,73 @@ class TestMatchingSequenceNames:
             assert count == 3
             assert err is None
 
+
+class TestAlphaFix:
+    def test_filter_formula(self):
+        f = alpha_fix_filter(0.45, 0.30)
+        assert f.startswith("format=rgba,lut=a=")
+        assert "0.4500" in f and "0.3000" in f
+        assert "clip(" in f
+
+    def test_filter_clamps_parameters(self):
+        low = alpha_fix_filter(-1.0, 0.0)
+        assert "0.0000" in low and "0.0200" in low
+        high = alpha_fix_filter(5.0, 9.0)
+        assert "0.9500" in high and "1.0000" in high
+
+    def test_prores_adds_lut_only_when_enabled(self):
+        cfg = PicSeqConfig(
+            input_dir="/tmp/seq", fps=30, width=1920, height=1080,
+            scan_format="%06d.png", output_format=OutputFormat.MOV_PRORES,
+            alpha_fix=True,
+        )
+        cmd = build_command(cfg, encoder="prores_ks", has_alpha=True)
+        vf = cmd[cmd.index("-vf") + 1]
+        assert vf.startswith("format=rgba,lut=a=")
+        cfg.alpha_fix = False
+        cmd2 = build_command(cfg, encoder="prores_ks", has_alpha=True)
+        assert "-vf" not in cmd2
+
+    def test_alpha_fix_ignored_without_alpha(self):
+        cfg = PicSeqConfig(
+            input_dir="/tmp/seq", fps=30, width=1920, height=1080,
+            scan_format="%06d.png", output_format=OutputFormat.MOV_PRORES,
+            alpha_fix=True,
+        )
+        cmd = build_command(cfg, encoder="prores_ks", has_alpha=False)
+        assert "-vf" not in cmd
+
+    def test_mp4_green_bg_chains_lut_before_overlay(self):
+        cfg = PicSeqConfig(
+            input_dir="/tmp/seq", fps=60, bitrate_mbps=16, width=1920, height=1080,
+            scan_format="%06d.png", output_format=OutputFormat.MP4_HEVC,
+            background_mode=BackgroundMode.GREEN, alpha_fix=True,
+        )
+        cmd = build_command(cfg, encoder="hevc_nvenc", has_alpha=True)
+        vf = cmd[cmd.index("-vf") + 1]
+        assert "[0:v]format=rgba,lut=a=" in vf
+        assert "[bg][fg]overlay=shortest=1" in vf
+
+    def test_mp4_no_bg_adds_lut_only(self):
+        cfg = PicSeqConfig(
+            input_dir="/tmp/seq", fps=60, bitrate_mbps=16, width=1920, height=1080,
+            scan_format="%06d.png", output_format=OutputFormat.MP4_H264,
+            background_mode=BackgroundMode.TRANSPARENT, alpha_fix=True,
+        )
+        cmd = build_command(cfg, encoder="h264_nvenc", has_alpha=True)
+        assert cmd[cmd.index("-vf") + 1].startswith("format=rgba,lut=a=")
+
+    def test_config_roundtrip_alpha_fields(self):
+        cfg = PicSeqConfig(
+            input_dir="/tmp/seq", alpha_fix=True, alpha_threshold=0.5, alpha_softness=0.25,
+        )
+        back = PicSeqConfig.from_dict(cfg.to_dict())
+        assert back.alpha_fix is True
+        assert back.alpha_threshold == pytest.approx(0.5)
+        assert back.alpha_softness == pytest.approx(0.25)
+
+    def test_config_defaults_alpha_fix_off(self):
+        cfg = PicSeqConfig(input_dir="/tmp/seq")
+        assert cfg.alpha_fix is False
+        assert cfg.alpha_threshold == pytest.approx(0.45)
+        assert cfg.alpha_softness == pytest.approx(0.30)
